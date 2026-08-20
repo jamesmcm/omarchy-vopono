@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.jamesmcm.vopono",
+  "name": "Vopono",
+  "version": "0.1.0",
+  "author": "James McMurray",
+  "license": "GPL-3.0-or-later",
+  "description": "Launch and monitor applications through vopono VPN namespaces.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Vopono",
+    "description": "Route individual applications through vopono VPN namespaces.",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "pollIntervalSec": 10,
+      "showActiveCount": true,
+      "defaultProvider": "Mullvad",
+      "defaultProtocol": "Wireguard",
+      "defaultServer": "",
+      "voponoBinary": "vopono"
+    },
+    "schema": [
+      {
+        "key": "pollIntervalSec",
+        "type": "integer",
+        "label": "Status poll interval (seconds)",
+        "min": 3,
+        "max": 3600,
+        "step": 1,
+        "defaultValue": 10
+      },
+      {
+        "key": "showActiveCount",
+        "type": "boolean",
+        "label": "Show active namespace count",
+        "defaultValue": true
+      },
+      {
+        "key": "defaultProvider",
+        "type": "string",
+        "label": "Default provider",
+        "defaultValue": "Mullvad"
+      },
+      {
+        "key": "defaultProtocol",
+        "type": "string",
+        "label": "Default protocol",
+        "defaultValue": "Wireguard"
+      },
+      {
+        "key": "defaultServer",
+        "type": "string",
+        "label": "Default server prefix",
+        "defaultValue": ""
+      },
+      {
+        "key": "voponoBinary",
+        "type": "string",
+        "label": "Vopono executable",
+        "defaultValue": "vopono"
+      }
+    ]
+  }
+}
