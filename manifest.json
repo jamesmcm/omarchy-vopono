@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.jamesmcm.vopono",
   "name": "Vopono",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "James McMurray",
   "license": "GPL-3.0-or-later",
   "description": "Launch and monitor applications through vopono VPN namespaces.",
@@ -20,21 +20,31 @@
     "defaultSection": "right",
     "defaults": {
       "pollIntervalSec": 10,
+      "panelPollIntervalSec": 3,
       "showActiveCount": true,
-      "defaultProvider": "Mullvad",
-      "defaultProtocol": "Wireguard",
-      "defaultServer": "",
-      "voponoBinary": "vopono"
+      "defaultProvider": "",
+      "defaultProtocol": "",
+      "voponoBinary": "vopono",
+      "omarchyBinary": "omarchy"
     },
     "schema": [
       {
         "key": "pollIntervalSec",
         "type": "integer",
-        "label": "Status poll interval (seconds)",
+        "label": "Status poll interval while panel is closed (seconds)",
         "min": 3,
         "max": 3600,
         "step": 1,
         "defaultValue": 10
+      },
+      {
+        "key": "panelPollIntervalSec",
+        "type": "integer",
+        "label": "Status poll interval while panel is open (seconds)",
+        "min": 2,
+        "max": 3600,
+        "step": 1,
+        "defaultValue": 3
       },
       {
         "key": "showActiveCount",
@@ -45,19 +55,13 @@
       {
         "key": "defaultProvider",
         "type": "string",
-        "label": "Default provider",
-        "defaultValue": "Mullvad"
+        "label": "Preferred provider (used when it has synced configs)",
+        "defaultValue": ""
       },
       {
         "key": "defaultProtocol",
         "type": "string",
-        "label": "Default protocol",
-        "defaultValue": "Wireguard"
-      },
-      {
-        "key": "defaultServer",
-        "type": "string",
-        "label": "Default server prefix",
+        "label": "Preferred protocol",
         "defaultValue": ""
       },
       {
@@ -65,6 +69,12 @@
         "type": "string",
         "label": "Vopono executable",
         "defaultValue": "vopono"
+      },
+      {
+        "key": "omarchyBinary",
+        "type": "string",
+        "label": "Omarchy CLI executable (terminal, file picker, agent)",
+        "defaultValue": "omarchy"
       }
     ]
   }

@@ -33,8 +33,7 @@ Panel {
   property string selectedProvider: ""
   property string selectedProtocol: ""
   property string selectedServer: ""
-  property bool manualServer: false
-  property bool routeSaved: false
+  property bool favouriteSaved: false
 
   property bool cursorActive: false
   property string cursorSection: "header"
@@ -50,12 +49,15 @@ Panel {
     return result
   }
   readonly property var protocolOptions: service.protocolOptions(root.selectedProvider)
+  readonly property bool providerIsCustom: root.selectedProvider === "Custom"
   readonly property bool serverRequired: service.requiresServer(root.selectedProvider, root.selectedProtocol)
   readonly property bool formValid: service.ready
     && root.selectedCommand.trim() !== ""
-    && root.selectedProvider.trim() !== ""
-    && root.selectedProtocol.trim() !== ""
-    && (!root.serverRequired || root.selectedServer.trim() !== "")
+    && root.selectedProvider !== ""
+    && (root.providerIsCustom
+      ? service.customConfigPath !== ""
+      : root.selectedProtocol !== ""
+        && (!root.serverRequired || root.selectedServer.trim() !== ""))
   readonly property string indicatorText: {
     var icon = "󰦝"
     if (!Parser.booleanValue(root.setting("showActiveCount", true), true)) return icon
@@ -75,9 +77,11 @@ Panel {
     var shown = 0
     for (var i = 0; i < root.service.namespaces.length && shown < 4; i++) {
       var namespace = root.service.namespaces[i]
+      var flag = Parser.countryFlag(namespace.countryCode)
       for (var j = 0; j < namespace.applications.length && shown < 4; j++) {
         var application = namespace.applications[j]
-        lines.push(Parser.commandLabel(application.command)
+        lines.push((flag ? flag + " " : "")
+          + Parser.commandLabel(application.command)
           + " · " + namespace.provider + " · " + namespace.protocol)
         shown++
       }
@@ -141,79 +145,125 @@ Panel {
     root.selectedAppId = application.value
     root.selectedAppName = application.label
     root.selectedCommand = application.command
-    root.routeSaved = false
+    root.favouriteSaved = false
   }
 
   function resetServerInput() {
     root.selectedServer = ""
-    if (serverField) serverField.text = ""
     if (serverPicker) serverPicker.value = ""
   }
 
+  function serverOptionFor(value) {
+    var wanted = String(value || "")
+    for (var i = 0; i < service.servers.length; i++) {
+      if (service.servers[i].value === wanted) return service.servers[i]
+    }
+    return null
+  }
+
+  // The configured default provider only applies while it actually has synced
+  // configs; otherwise the first synced provider (or Custom) is used.
   function initializeForm() {
-    if (root.selectedProvider === "") {
-      var configuredProvider = String(root.setting("defaultProvider", "Mullvad"))
-      root.selectedProvider = configuredProvider
+    var options = service.providerOptions
+    if (root.selectedProvider === "" || !options.some(function(option) {
+          return option.value.toLowerCase() === root.selectedProvider.toLowerCase()
+        })) {
+      var configuredProvider = String(root.setting("defaultProvider", "")).toLowerCase()
+      var match = null
+      for (var i = 0; i < options.length; i++) {
+        if (configuredProvider !== "" && options[i].value.toLowerCase() === configuredProvider) {
+          match = options[i]
+          break
+        }
+      }
+      if (match) root.selectedProvider = match.value
+      else if (options.length > 0) root.selectedProvider = options[0].value
+      else root.selectedProvider = "Custom"
     }
-    if (root.selectedProtocol === ""
-        || !root.protocolOptions.some(function(option) { return option.value === root.selectedProtocol })) {
-      var configuredProtocol = String(root.setting("defaultProtocol", "Wireguard"))
-      var protocol = root.protocolOptions.some(function(option) { return option.value === configuredProtocol })
+    root.selectProtocolDefaults()
+    if (!root.providerIsCustom) {
+      root.service.refreshServers(root.selectedProvider, root.selectedProtocol)
+    }
+  }
+
+  function selectProtocolDefaults() {
+    if (root.providerIsCustom) {
+      root.selectedProtocol = ""
+      return
+    }
+    var valid = root.protocolOptions
+    if (!valid.some(function(option) { return option.value === root.selectedProtocol })) {
+      var configuredProtocol = String(root.setting("defaultProtocol", ""))
+      var chosen = valid.some(function(option) { return option.value === configuredProtocol })
         ? configuredProtocol
-        : root.protocolOptions[0].value
-      root.selectedProtocol = protocol
+        : (valid.length > 0 ? valid[0].value : "")
+      root.selectedProtocol = chosen
     }
-    if (root.selectedServer === "") root.selectedServer = String(root.setting("defaultServer", ""))
-    root.service.refreshServers(root.selectedProvider, root.selectedProtocol)
   }
 
   function selectProvider(value) {
     root.selectedProvider = String(value || "")
-    var options = root.protocolOptions
-    if (!options.some(function(option) { return option.value === root.selectedProtocol }))
-      root.selectedProtocol = options.length > 0 ? options[0].value : ""
+    root.selectProtocolDefaults()
     root.resetServerInput()
-    root.manualServer = false
-    root.routeSaved = false
-    root.service.refreshServers(root.selectedProvider, root.selectedProtocol)
+    root.favouriteSaved = false
+    if (!root.providerIsCustom) {
+      root.service.refreshServers(root.selectedProvider, root.selectedProtocol)
+    }
   }
 
   function selectProtocol(value) {
     root.selectedProtocol = String(value || "")
     root.resetServerInput()
-    root.manualServer = false
-    root.routeSaved = false
+    root.favouriteSaved = false
     root.service.refreshServers(root.selectedProvider, root.selectedProtocol)
   }
 
   function launchCurrent() {
     if (!root.formValid) {
-      if (!service.ready) service.lastError = "Start the vopono daemon before launching applications."
+      if (!service.installed) service.lastError = "Vopono is not installed or not on PATH."
+      else if (!service.daemonAvailable) service.lastError = "Start the vopono daemon before launching applications."
       else if (root.selectedCommand.trim() === "") service.lastError = "Choose an application or enter a custom command."
+      else if (root.providerIsCustom && service.customConfigPath === "") service.lastError = "Choose a custom config file first."
+      else if (root.selectedProtocol === "") service.lastError = "Choose a protocol."
       else if (root.serverRequired && root.selectedServer.trim() === "")
-        service.lastError = "Enter a server prefix or choose a synced server."
+        service.lastError = "Choose a synced server."
       return
     }
     root.service.launch(
       root.selectedCommand,
       root.selectedAppName,
       root.selectedProvider,
-      root.selectedProtocol,
-      root.selectedServer
+      root.providerIsCustom ? service.customConfigProtocol : root.selectedProtocol,
+      root.selectedServer,
+      root.providerIsCustom ? service.customConfigPath : ""
     )
   }
 
-  function saveCurrentRoute() {
+  function saveCurrentFavourite() {
     if (!root.formValid) return
-    var routeName = root.selectedAppName
-      + (root.selectedServer.trim() !== "" ? " · " + root.selectedServer.trim() : "")
-    root.routeSaved = root.service.addRoute({
-      name: routeName,
+    var label = root.selectedAppName
+    var countryCode = ""
+    var country = ""
+    if (root.providerIsCustom) {
+      label += " · " + Parser.commandLabel(service.customConfigPath)
+    } else {
+      if (root.selectedServer.trim() !== "") label += " · " + root.selectedServer.trim()
+      var option = root.serverOptionFor(root.selectedServer)
+      if (option) {
+        countryCode = option.countryCode
+        country = option.country
+      }
+    }
+    root.favouriteSaved = root.service.addRoute({
+      name: label,
       desktopId: root.selectedAppId === "__custom__" ? "" : root.selectedAppId,
       command: root.selectedCommand,
       provider: root.selectedProvider,
-      protocol: root.selectedProtocol,
-      server: root.selectedServer
+      protocol: root.providerIsCustom ? service.customConfigProtocol : root.selectedProtocol,
+      server: root.selectedServer,
+      customConfig: root.providerIsCustom ? service.customConfigPath : "",
+      countryCode: countryCode,
+      country: country
     })
   }
 
@@ -222,9 +272,18 @@ Panel {
     root.service.launchRoute(route)
   }
 
+  // Sync opens a floating terminal so provider credential prompts work.
+  function syncCurrent() {
+    if (!root.selectedProvider) {
+      service.lastError = "Choose a provider before syncing."
+      return
+    }
+    service.sync(root.selectedProvider, root.providerIsCustom ? "" : root.selectedProtocol)
+  }
+
   function firstInteractiveSection() {
     if (root.service.namespaces.length > 0) return "active"
-    if (root.service.routes.length > 0) return "routes"
+    if (root.service.routes.length > 0) return "favourites"
     return "launch"
   }
 
@@ -248,14 +307,14 @@ Panel {
       } else if (root.cursorIndex < activeLast) {
         root.cursorIndex++
       } else {
-        root.cursorSection = root.service.routes.length > 0 ? "routes" : "launch"
+        root.cursorSection = root.service.routes.length > 0 ? "favourites" : "launch"
         root.cursorIndex = 0
       }
       return
     }
 
-    if (root.cursorSection === "routes") {
-      var routeLast = root.service.routes.length - 1
+    if (root.cursorSection === "favourites") {
+      var favouriteLast = root.service.routes.length - 1
       if (dy < 0) {
         if (root.cursorIndex > 0) root.cursorIndex--
         else if (root.service.namespaces.length > 0) {
@@ -264,7 +323,7 @@ Panel {
         } else {
           root.cursorSection = "header"
         }
-      } else if (root.cursorIndex < routeLast) {
+      } else if (root.cursorIndex < favouriteLast) {
         root.cursorIndex++
       } else {
         root.cursorSection = "launch"
@@ -275,7 +334,7 @@ Panel {
 
     if (root.cursorSection === "launch" && dy < 0) {
       if (root.service.routes.length > 0) {
-        root.cursorSection = "routes"
+        root.cursorSection = "favourites"
         root.cursorIndex = root.service.routes.length - 1
       } else if (root.service.namespaces.length > 0) {
         root.cursorSection = "active"
@@ -290,7 +349,7 @@ Panel {
   function activateCursor() {
     if (root.cursorSection === "header") {
       root.service.refresh()
-    } else if (root.cursorSection === "routes"
+    } else if (root.cursorSection === "favourites"
                && root.cursorIndex >= 0 && root.cursorIndex < root.service.routes.length) {
       root.launchRoute(root.service.routes[root.cursorIndex])
     } else if (root.cursorSection === "launch") {
@@ -336,9 +395,9 @@ Panel {
     fontSize: Style.bar.iconFont
     fixedWidth: -1
     fixedHeight: -1
-    active: service.activeCount > 0 || service.state === "error"
-    activeColor: service.state === "error" ? root.urgent : Color.accent
-    foreground: service.state === "missing" ? Qt.darker(root.foreground, 1.5) : root.foreground
+    active: service.activeCount > 0 || service.health === "error" || service.health === "dependencies"
+    activeColor: service.health === "error" || service.health === "dependencies" ? root.urgent : Color.accent
+    foreground: service.health === "missing" ? Qt.darker(root.foreground, 1.5) : root.foreground
     tooltipText: root.tooltipText
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.MiddleButton) root.service.refresh()
@@ -361,7 +420,7 @@ Panel {
       id: keyCatcher
       anchors.fill: parent
       blocked: appPicker.popupOpen || providerPicker.popupOpen || protocolPicker.popupOpen
-        || serverPicker.popupOpen || serverField.activeFocus || customCommandField.activeFocus
+        || serverPicker.popupOpen || customCommandField.activeFocus
       onMoveRequested: function(dx, dy) {
         if (!root.cursorActive) root.cursorActive = true
         else root.moveCursor(dx, dy)
@@ -371,13 +430,16 @@ Panel {
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
         if (t === "r" || t === "R") root.service.refresh()
-        else if (t === "s" || t === "S") root.service.sync(root.selectedProvider, root.selectedProtocol)
+        else if (t === "s" || t === "S") root.syncCurrent()
         else if (t === "l" || t === "L") root.launchCurrent()
-        else if (t === "e" || t === "E") root.saveCurrentRoute()
+        else if (t === "e" || t === "E") root.saveCurrentFavourite()
         else if (t === "a" || t === "A") appPicker.open()
         else if (t === "p" || t === "P") providerPicker.open()
-        else if (t === "o" || t === "O") protocolPicker.open()
-        else if (t === "/") serverField.forceActiveFocus()
+        else if ((t === "o" || t === "O") && !root.providerIsCustom) protocolPicker.open()
+        else if (t === "/") {
+          if (root.providerIsCustom) chooseConfigButton.clicked()
+          else if (root.serverRequired) serverPicker.open()
+        }
       }
 
       Flickable {
@@ -426,8 +488,9 @@ Panel {
                   height: width
                   radius: width / 2
                   anchors.verticalCenter: parent.verticalCenter
-                  color: service.state === "error" ? root.urgent
-                    : (service.state === "active" ? Color.accent : root.foreground)
+                  color: service.health === "error" || service.health === "dependencies"
+                    ? root.urgent
+                    : (service.health === "active" ? Color.accent : root.foreground)
                 }
 
                 Text {
@@ -444,7 +507,6 @@ Panel {
                 foreground: root.foreground
                 hoverColor: Color.accent
                 tooltipText: "Refresh status (r)"
-                enabled: !service.refreshing
                 anchors.verticalCenter: parent.verticalCenter
                 onClicked: service.refresh()
               }
@@ -453,12 +515,14 @@ Panel {
 
           BorderSurface {
             id: notice
-            visible: !service.installed || !service.daemonAvailable || service.errorText !== ""
+            visible: !service.installed || !service.daemonAvailable
+              || service.dependencyProblem !== "" || service.errorText !== ""
             width: parent.width
             implicitHeight: noticeColumn.implicitHeight + Style.spacing.lg * 2
             color: Style.normalFillFor(root.foreground, Color.accent, root.urgent)
             borderSpec: Border.flat(
-              service.errorText !== "" ? root.urgent : Color.accent,
+              (service.errorText !== "" || service.dependencyProblem !== "")
+                ? root.urgent : Color.accent,
               Style.normalBorderWidth
             )
             radius: Style.cornerRadius
@@ -469,18 +533,47 @@ Panel {
               anchors.margins: Style.spacing.lg
               spacing: Style.spacing.xs
 
-              Text {
+              Row {
                 width: parent.width
-                text: {
-                  if (!service.installed) return "Vopono is not installed."
-                  if (!service.daemonAvailable) return "Vopono daemon isn't running."
-                  return "Vopono reported an error."
+                spacing: Style.spacing.sm
+
+                Text {
+                  width: parent.width - noticeActions.implicitWidth - Style.spacing.sm
+                  text: !service.installed ? "Vopono is not installed."
+                    : (service.errorText !== "" ? "Vopono reported an error."
+                      : (service.dependencyProblem !== "" ? "Missing dependency."
+                        : "Vopono daemon isn't running."))
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  font.bold: true
+                  wrapMode: Text.Wrap
+                  anchors.verticalCenter: parent.verticalCenter
                 }
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.body
-                font.bold: true
-                wrapMode: Text.Wrap
+
+                Row {
+                  id: noticeActions
+                  spacing: Style.spacing.xs
+                  anchors.verticalCenter: parent.verticalCenter
+
+                  Button {
+                    id: diagnoseButton
+                    visible: service.installed && service.hasReportedError
+                    text: "Diagnose"
+                    foreground: root.foreground
+                    accent: Color.accent
+                    tooltipText: "Collect logs and ask the Omarchy AI agent"
+                    onClicked: service.diagnose()
+                  }
+
+                  PanelActionButton {
+                    iconText: "󰅙"
+                    foreground: root.foreground
+                    hoverColor: Color.accent
+                    tooltipText: "Dismiss and refresh"
+                    onClicked: service.dismissErrors()
+                  }
+                }
               }
 
               Text {
@@ -494,7 +587,23 @@ Panel {
               }
 
               Text {
+                visible: service.installed && service.dependencyProblem !== ""
+                width: parent.width
+                text: service.dependencyProblem !== ""
+                  ? service.dependencyProblem
+                    + ". Install it with: sudo pacman -S "
+                    + (service.dependencyProblem.indexOf("wireguard-tools") === 0
+                      ? "wireguard-tools" : "openvpn")
+                  : ""
+                color: Qt.darker(root.foreground, 1.3)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.Wrap
+              }
+
+              Text {
                 visible: service.installed && !service.daemonAvailable
+                  && service.dependencyProblem === "" && !service.hasReportedError
                 width: parent.width
                 text: "Enable it with: sudo systemctl enable --now vopono"
                 color: Qt.darker(root.foreground, 1.3)
@@ -541,7 +650,10 @@ Panel {
                   spacing: Style.spacing.sm
 
                   Text {
-                    text: modelData.provider + " · " + modelData.protocol
+                    text: Parser.countryFlag(modelData.countryCode) !== ""
+                      ? Parser.countryFlag(modelData.countryCode) + " "
+                        + modelData.provider + " · " + modelData.protocol
+                      : modelData.provider + " · " + modelData.protocol
                     color: root.foreground
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
@@ -560,7 +672,8 @@ Panel {
 
                 Text {
                   width: parent.width
-                  text: modelData.name
+                  text: (modelData.country !== "" ? modelData.country + " · " : "")
+                    + (modelData.server !== "" ? modelData.server : modelData.name)
                   color: Qt.darker(root.foreground, 1.55)
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
@@ -618,14 +731,14 @@ Panel {
           }
 
           Column {
-            id: routesSection
+            id: favouritesSection
             width: parent.width
             visible: service.routes.length > 0
             spacing: Style.space(6)
 
             PanelSeparator { foreground: root.foreground }
             PanelSectionHeader {
-              text: "ROUTES"
+              text: "FAVOURITES"
               foreground: root.foreground
               fontFamily: root.fontFamily
             }
@@ -633,19 +746,34 @@ Panel {
             Repeater {
               model: service.routes
               delegate: CursorSurface {
-                id: routeRow
+                id: favouriteRow
                 required property var modelData
                 required property int index
-                width: routesSection.width
-                implicitHeight: routeColumn.implicitHeight + Style.spacing.md * 2
-                hasCursor: root.cursorActive && root.cursorSection === "routes" && root.cursorIndex === index
+                width: favouritesSection.width
+                implicitHeight: favouriteColumn.implicitHeight + Style.spacing.md * 2
+                hasCursor: root.cursorActive && root.cursorSection === "favourites"
+                  && root.cursorIndex === index
                 foreground: root.foreground
                 accent: Color.accent
 
+                // Declared before the action buttons so they stack above it
+                // and receive their own clicks.
+                MouseArea {
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onEntered: {
+                    root.cursorActive = true
+                    root.cursorSection = "favourites"
+                    root.cursorIndex = index
+                  }
+                  onClicked: root.launchRoute(modelData)
+                }
+
                 Column {
-                  id: routeColumn
+                  id: favouriteColumn
                   anchors.left: parent.left
-                  anchors.right: trail.left
+                  anchors.right: favouriteActions.left
                   anchors.verticalCenter: parent.verticalCenter
                   anchors.leftMargin: Style.spacing.md
                   anchors.rightMargin: Style.spacing.sm
@@ -661,7 +789,10 @@ Panel {
                   }
                   Text {
                     width: parent.width
-                    text: modelData.provider + " · " + modelData.server + " · " + modelData.protocol
+                    text: modelData.provider === "Custom"
+                      ? "Custom · " + modelData.customConfig
+                      : modelData.provider + " · " + modelData.server + " · "
+                        + Parser.protocolLabel(modelData.protocol)
                     color: Qt.darker(root.foreground, 1.4)
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
@@ -669,28 +800,38 @@ Panel {
                   }
                 }
 
-                Text {
-                  id: trail
+                Row {
+                  id: favouriteActions
                   anchors.right: parent.right
                   anchors.rightMargin: Style.spacing.md
                   anchors.verticalCenter: parent.verticalCenter
-                  text: "▶"
-                  color: root.cursorActive && root.cursorSection === "routes" && root.cursorIndex === index
-                    ? Color.accent : Qt.darker(root.foreground, 1.25)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                }
+                  spacing: Style.spacing.xs
 
-                MouseArea {
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  onEntered: {
-                    root.cursorActive = true
-                    root.cursorSection = "routes"
-                    root.cursorIndex = index
+                  PanelActionButton {
+                    iconText: "▶"
+                    foreground: root.foreground
+                    hoverColor: Color.accent
+                    tooltipText: "Launch"
+                    hasCursor: root.cursorActive && root.cursorSection === "favourites"
+                      && root.cursorIndex === index
+                    onClicked: root.launchRoute(modelData)
                   }
-                  onClicked: root.launchRoute(modelData)
+
+                  PanelActionButton {
+                    iconText: "󰆴"
+                    foreground: root.foreground
+                    hoverColor: root.urgent
+                    tooltipText: "Remove favourite"
+                    hasCursor: root.cursorActive && root.cursorSection === "favourites"
+                      && root.cursorIndex === index
+                    onClicked: {
+                      service.removeRoute(index)
+                      if (root.cursorSection === "favourites"
+                          && root.cursorIndex >= service.routes.length) {
+                        root.cursorIndex = Math.max(0, service.routes.length - 1)
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -742,7 +883,7 @@ Panel {
               id: providerPicker
               width: parent.width
               label: "Provider"
-              options: service.providers
+              options: service.providerOptions
               value: root.selectedProvider
               foreground: Color.popups.text
               fontFamily: root.fontFamily
@@ -751,6 +892,7 @@ Panel {
 
             SearchableDropdown {
               id: protocolPicker
+              visible: !root.providerIsCustom && root.protocolOptions.length > 0
               width: parent.width
               label: "Protocol"
               options: root.protocolOptions
@@ -760,49 +902,14 @@ Panel {
               onChanged: root.selectProtocol(value)
             }
 
-            Row {
+            Text {
+              visible: root.providerIsCustom
               width: parent.width
-              spacing: Style.spacing.sm
-              visible: root.serverRequired
-
-              SearchableDropdown {
-                id: serverPicker
-                visible: service.servers.length > 0 && !root.manualServer
-                width: parent.width - manualServerButton.implicitWidth - Style.spacing.sm
-                label: "Server"
-                options: service.servers
-                value: root.selectedServer
-                foreground: Color.popups.text
-                fontFamily: root.fontFamily
-                onChanged: root.selectedServer = value
-              }
-
-              TextField {
-                id: serverField
-                visible: service.servers.length === 0 || root.manualServer
-                width: parent.width - manualServerButton.implicitWidth - Style.spacing.sm
-                placeholderText: "Server prefix, e.g. se or sweden"
-                foreground: root.foreground
-                accent: Color.accent
-                text: root.selectedServer
-                onTextChanged: root.selectedServer = text
-                Keys.onPressed: function(event) {
-                  if (event.key === Qt.Key_Escape) {
-                    root.close()
-                    event.accepted = true
-                  }
-                }
-              }
-
-              Button {
-                id: manualServerButton
-                text: service.servers.length > 0 && !root.manualServer ? "Type" : "List"
-                foreground: root.foreground
-                accent: Color.accent
-                tooltipText: service.servers.length > 0 && !root.manualServer
-                  ? "Enter a server prefix manually" : "Use synced server configs"
-                onClicked: root.manualServer = !root.manualServer
-              }
+              text: "Protocol is detected from the config file."
+              color: Qt.darker(root.foreground, 1.5)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.Wrap
             }
 
             Row {
@@ -810,28 +917,64 @@ Panel {
               spacing: Style.spacing.sm
               visible: root.serverRequired
 
-              Text {
-                width: parent.width - loadServersButton.implicitWidth - Style.spacing.sm
-                text: service.serversLoading
-                  ? "Loading synced server configs…"
-                  : (service.serverError !== "" ? service.serverError
-                    : (service.servers.length > 0
-                      ? service.servers.length + " synced server configs; prefixes are accepted."
-                      : "Sync this provider or enter a server prefix manually."))
-                color: service.serverError !== "" ? root.urgent : Qt.darker(root.foreground, 1.5)
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                wrapMode: Text.Wrap
+              SearchableDropdown {
+                id: serverPicker
+                width: parent.width
+                label: "Server"
+                options: service.servers
+                value: root.selectedServer
+                placeholderText: "Search synced configs…"
+                emptyText: service.serversLoading ? "Loading…" : "No synced configs"
+                foreground: Color.popups.text
+                fontFamily: root.fontFamily
+                onChanged: {
+                  root.selectedServer = value
+                  root.favouriteSaved = false
+                }
               }
+            }
+
+            Column {
+              width: parent.width
+              spacing: Style.spacing.xxs
+              visible: root.providerIsCustom
 
               Button {
-                id: loadServersButton
-                text: "Load"
+                id: chooseConfigButton
+                text: service.pickingCustomConfig ? "Choosing…" : "Choose config file…"
                 foreground: root.foreground
                 accent: Color.accent
-                enabled: !service.serversLoading
-                onClicked: service.refreshServers(root.selectedProvider, root.selectedProtocol)
+                onClicked: service.chooseCustomConfig()
               }
+
+              Text {
+                width: parent.width
+                text: service.customConfigPath === ""
+                  ? "Pick a WireGuard .conf or OpenVPN .ovpn file."
+                  : Parser.commandLabel(service.customConfigPath)
+                    + (service.customConfigProtocol !== ""
+                      ? " · " + Parser.protocolLabel(service.customConfigProtocol)
+                      : "")
+                color: Qt.darker(root.foreground, 1.5)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideMiddle
+              }
+            }
+
+            Text {
+              width: parent.width
+              visible: !root.providerIsCustom && root.serverRequired
+                && (service.serverError !== "" || (service.servers.length > 0 && !service.serversLoading))
+              text: service.serverError !== ""
+                ? service.serverError + " Use Sync to fetch provider configs."
+                : (service.serversLoading
+                  ? "Loading synced server configs…"
+                  : service.servers.length + " synced server configs.")
+              color: service.serverError !== "" ? root.urgent : Qt.darker(root.foreground, 1.5)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.Wrap
             }
 
             Row {
@@ -848,18 +991,19 @@ Panel {
                 foreground: root.foreground
                 accent: Color.accent
                 active: root.cursorActive && root.cursorSection === "launch"
-                enabled: root.formValid && !service.launching && !service.syncing
+                enabled: root.formValid && !service.launching
                 focusable: true
                 onClicked: root.launchCurrent()
               }
 
               Button {
                 id: saveButton
-                text: root.routeSaved ? "Saved" : "Save route"
+                text: root.favouriteSaved ? "Saved ✓" : "Save"
                 foreground: root.foreground
                 accent: Color.accent
                 enabled: root.formValid
-                onClicked: root.saveCurrentRoute()
+                tooltipText: "Add to favourites for quick launching"
+                onClicked: root.saveCurrentFavourite()
               }
 
               Button {
@@ -868,10 +1012,10 @@ Panel {
                 foreground: root.foreground
                 accent: Color.accent
                 enabled: !service.syncing && root.selectedProvider !== ""
-                  && root.selectedProtocol !== "" && root.selectedProvider !== "Warp"
-                  && root.selectedProtocol !== "Warp"
-                tooltipText: "Sync provider configs"
-                onClicked: service.sync(root.selectedProvider, root.selectedProtocol)
+                  && !root.providerIsCustom
+                  && root.selectedProvider !== "Warp"
+                tooltipText: "Sync provider configs in a terminal"
+                onClicked: root.syncCurrent()
               }
             }
           }

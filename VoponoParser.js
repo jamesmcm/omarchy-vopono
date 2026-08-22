@@ -1,8 +1,41 @@
-// Compatibility helpers for vopono's tab-separated CLI output.
+// Compatibility helpers for vopono's CLI output.
 //
-// The current vopono CLI exposes list and servers as TSV. The parser also
-// accepts the structured shape proposed for a future frontend API so the QML
-// service does not need to change when that API lands.
+// The plugin talks to vopono through its versioned JSON interfaces:
+// status --json, providers --json and servers --json. The legacy
+// tab-separated parsers are kept so old vopono builds keep working and so
+// the pure-JS layer stays testable from node.
+
+var SINGLE_INSTANCE_BROWSERS = [
+  "google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+  "brave", "brave-browser", "firefox", "firefox-developer-edition",
+  "firefox-bin", "librewolf", "vivaldi", "vivaldi-stable", "opera",
+  "microsoft-edge", "microsoft-edge-stable"
+]
+
+// providers --json reports lowercase ids; vopono exec expects the exact
+// enum casing for --provider.
+var PROVIDER_CLI_NAMES = {
+  privateinternetaccess: "PrivateInternetAccess",
+  mullvad: "Mullvad",
+  protonvpn: "ProtonVPN",
+  mozillavpn: "MozillaVPN",
+  azirevpn: "AzireVPN",
+  airvpn: "AirVPN",
+  ivpn: "IVPN",
+  nordvpn: "NordVPN",
+  warp: "Warp"
+}
+
+// Canonical protocol names used by vopono exec --protocol.
+var PROTOCOL_LABELS = {
+  wireguard: { value: "Wireguard", label: "WireGuard" },
+  amneziawg: { value: "AmneziaWG", label: "AmneziaWG" },
+  openvpn: { value: "OpenVpn", label: "OpenVPN" },
+  openconnect: { value: "OpenConnect", label: "OpenConnect" },
+  openfortivpn: { value: "OpenFortiVpn", label: "OpenFortiVPN" },
+  ssh: { value: "Ssh", label: "SSH" },
+  warp: { value: "Warp", label: "Warp" }
+}
 
 function cleanText(value) {
   return String(value === undefined || value === null ? "" : value)
@@ -23,6 +56,40 @@ function numberValue(value, fallback) {
   return isFinite(result) ? result : fallback
 }
 
+// ---------------------------------------------------------------------------
+// Country flags
+
+function countryFlag(code) {
+  var value = trim(code).toLowerCase()
+  if (!/^[a-z]{2}$/.test(value)) return ""
+  var base = 0x1f1e6
+  // Regional indicators sit outside the BMP; fromCharCode would truncate.
+  return String.fromCodePoint(base + (value.charCodeAt(0) - 97))
+    + String.fromCodePoint(base + (value.charCodeAt(1) - 97))
+}
+
+// ---------------------------------------------------------------------------
+// Durations
+
+function formatDuration(totalSeconds) {
+  var seconds = Math.max(0, Math.round(numberValue(totalSeconds, 0)))
+  if (seconds <= 0) return ""
+  var days = Math.floor(seconds / 86400)
+  var hours = Math.floor((seconds % 86400) / 3600)
+  var minutes = Math.floor((seconds % 3600) / 60)
+  var rest = seconds % 60
+  var parts = []
+  if (days > 0) parts.push(days + "d")
+  if (hours > 0) parts.push(hours + "h")
+  if (minutes > 0 && days === 0) parts.push(minutes + "m")
+  if (rest > 0 && days === 0 && hours === 0) parts.push(rest + "s")
+  if (parts.length === 0) parts.push("0s")
+  return parts.join(" ")
+}
+
+// ---------------------------------------------------------------------------
+// Legacy TSV parsing
+
 function parseTable(raw) {
   var lines = cleanText(raw).split("\n")
   var header = null
@@ -31,6 +98,9 @@ function parseTable(raw) {
   for (var i = 0; i < lines.length; i++) {
     var line = lines[i]
     if (trim(line) === "") continue
+    // Indented sub-rows (e.g. `  app <id>` under a namespace row) are details
+    // of the previous row, not rows of their own.
+    if (/^\s/.test(line)) continue
 
     var cells = line.split("\t")
     if (!header) {
@@ -66,7 +136,7 @@ function parseNamespaces(raw) {
       name: row.namespace,
       provider: row.provider || "Unknown",
       protocol: row.protocol || "Unknown",
-      applicationCount: Math.max(0, Math.round(numberValue(row.num_applications, 0))),
+      applicationCount: Math.max(0, Math.round(numberValue(row.applications !== undefined ? row.applications : row.num_applications, 0))),
       uptime: row.uptime || ""
     })
   }
@@ -90,21 +160,39 @@ function parseApplications(raw) {
   return result
 }
 
+// ---------------------------------------------------------------------------
+// JSON documents
+
+function parseJsonDocument(raw) {
+  try {
+    return typeof raw === "string" ? JSON.parse(raw) : raw
+  } catch (error) {
+    return null
+  }
+}
+
 function normalizeApplication(application) {
   if (typeof application === "string") {
-    return { command: application, uptime: "" }
+    return { id: "", pid: null, command: application, uptime: "" }
   }
   if (!isObject(application)) return null
-  var result = {
-    command: String(application.command || application.application || application.name || ""),
-    uptime: String(application.uptime || application.uptime_text || "")
+  var command = String(application.command || application.application
+    || application.name || "")
+  if (!command) return null
+  return {
+    id: String(application.id || ""),
+    pid: application.pid === undefined ? null : application.pid,
+    command: command,
+    uptime: application.uptime_seconds !== undefined
+      ? formatDuration(application.uptime_seconds)
+      : String(application.uptime || application.uptime_text || "")
   }
-  if (application.pid !== undefined) result.pid = application.pid
-  return result
 }
 
 function normalizeNamespace(namespace) {
+  if (typeof namespace === "string") return null
   if (!isObject(namespace)) return null
+
   var applications = []
   var sourceApplications = Array.isArray(namespace.applications) ? namespace.applications : []
   for (var i = 0; i < sourceApplications.length; i++) {
@@ -112,35 +200,48 @@ function normalizeNamespace(namespace) {
     if (application && application.command) applications.push(application)
   }
 
+  var server = isObject(namespace.server) ? namespace.server : {}
+  var country = String(server.country_code || namespace.country_code || "")
+  var uptime = namespace.uptime_seconds !== undefined
+    ? formatDuration(namespace.uptime_seconds)
+    : String(namespace.uptime || namespace.uptime_text || "")
+
   return {
-    name: String(namespace.name || namespace.namespace || ""),
+    name: String(namespace.name || namespace.namespace || namespace.id || ""),
     provider: String(namespace.provider || "Unknown"),
     protocol: String(namespace.protocol || "Unknown"),
-    server: String(namespace.server || namespace.location || ""),
-    uptime: String(namespace.uptime || namespace.uptime_text || ""),
+    server: String(server.id || namespace.server || namespace.location || ""),
+    countryCode: country.toLowerCase(),
+    country: String(server.country || namespace.country || ""),
+    uptime: uptime,
     applications: applications
   }
 }
 
-function parseStatusJson(raw) {
-  var parsed
-  try {
-    parsed = typeof raw === "string" ? JSON.parse(raw) : raw
-  } catch (error) {
-    return []
-  }
-  if (!isObject(parsed) && !Array.isArray(parsed)) return []
-  var source = Array.isArray(parsed) ? parsed
-    : (Array.isArray(parsed.namespaces) ? parsed.namespaces
-      : (Array.isArray(parsed.connections) ? parsed.connections : []))
-  var result = []
+// status --json → { daemon: {...}, namespaces: [...] }. Never throws; an
+// unreadable document yields a daemon-unavailable result.
+function parseStatusDocument(raw) {
+  var parsed = parseJsonDocument(raw)
+  if (!isObject(parsed)) return { daemonAvailable: false, namespaces: [] }
+
+  var source = Array.isArray(parsed.namespaces) ? parsed.namespaces
+    : (Array.isArray(parsed.connections) ? parsed.connections : [])
+  var namespaces = []
   for (var i = 0; i < source.length; i++) {
     var namespace = normalizeNamespace(source[i])
-    if (namespace && namespace.name) result.push(namespace)
+    if (namespace && namespace.name) namespaces.push(namespace)
   }
-  return result
+
+  var daemon = isObject(parsed.daemon) ? parsed.daemon : {}
+  return {
+    daemonAvailable: daemon.available === true,
+    daemonVersion: String(daemon.version || ""),
+    daemonCompatible: daemon.compatible !== false,
+    namespaces: namespaces
+  }
 }
 
+// Legacy merged-TSV path, still used when status --json is unavailable.
 function mergeStatus(namespaceRaw, applicationRaw) {
   var namespaceRows = parseNamespaces(namespaceRaw)
   var applicationRows = parseApplications(applicationRaw)
@@ -153,6 +254,9 @@ function mergeStatus(namespaceRaw, applicationRaw) {
       name: row.name,
       provider: row.provider,
       protocol: row.protocol,
+      server: "",
+      countryCode: "",
+      country: "",
       uptime: row.uptime,
       applications: []
     }
@@ -168,6 +272,9 @@ function mergeStatus(namespaceRaw, applicationRaw) {
         name: app.namespace,
         provider: app.provider,
         protocol: app.protocol,
+        server: "",
+        countryCode: "",
+        country: "",
         uptime: app.uptime,
         applications: []
       }
@@ -175,6 +282,8 @@ function mergeStatus(namespaceRaw, applicationRaw) {
       result.push(target)
     }
     target.applications.push({
+      id: "",
+      pid: null,
       command: app.command,
       uptime: app.uptime
     })
@@ -186,29 +295,137 @@ function mergeStatus(namespaceRaw, applicationRaw) {
   return result
 }
 
-function stripConfigExtension(value) {
-  return trim(value).replace(/\.(conf|ovpn)$/i, "")
+// providers --json → dropdown options for providers with synced configs.
+// Warp is always offered (it needs no sync). Custom is appended by the UI.
+function parseProviders(raw) {
+  var parsed = parseJsonDocument(raw)
+  var source = parsed && Array.isArray(parsed.providers) ? parsed.providers : []
+  var result = []
+  for (var i = 0; i < source.length; i++) {
+    var entry = source[i]
+    if (!isObject(entry)) continue
+    var count = Math.max(0, Math.round(numberValue(entry.server_count, 0)))
+    if (entry.configured !== true || count === 0) continue
+
+    var id = String(entry.id || "").toLowerCase()
+    var cliName = PROVIDER_CLI_NAMES[id] || entry.name || id
+    var protocols = []
+    var sourceProtocols = Array.isArray(entry.protocols) ? entry.protocols : []
+    for (var p = 0; p < sourceProtocols.length; p++) {
+      var key = String(sourceProtocols[p] || "").toLowerCase()
+      var known = PROTOCOL_LABELS[key]
+      if (known && !protocols.some(function(option) { return option.value === known.value })) {
+        protocols.push({ value: known.value, label: known.label })
+      }
+    }
+    if (protocols.length === 0) continue
+
+    result.push({
+      value: cliName,
+      label: String(entry.name || cliName),
+      description: protocols.map(function(option) { return option.label }).join(" / ")
+        + " · " + count + " configs",
+      protocols: protocols,
+      serverCount: count,
+      lastSync: String(entry.last_sync || "")
+    })
+  }
+  result.sort(function(a, b) { return a.label.localeCompare(b.label) })
+  return result
 }
 
+function protocolLabel(value) {
+  var known = PROTOCOL_LABELS[String(value || "").toLowerCase()]
+  return known ? known.label : String(value || "")
+}
+
+// servers --json / legacy servers TSV → searchable dropdown options.
 function parseServers(raw) {
+  var parsed = parseJsonDocument(raw)
+
+  // JSON document shape.
+  if (parsed && Array.isArray(parsed.servers)) {
+    var options = []
+    var seenJson = {}
+    for (var j = 0; j < parsed.servers.length; j++) {
+      var entry = parsed.servers[j]
+      if (!isObject(entry)) continue
+      var id = String(entry.id || "").trim()
+      if (!id || seenJson[id]) continue
+      seenJson[id] = true
+      var flag = countryFlag(entry.country_code)
+      options.push({
+        value: id,
+        label: (flag ? flag + " " : "") + id,
+        description: [entry.country, entry.hostname, protocolLabel(entry.protocol)]
+          .filter(function(part) { return Boolean(String(part || "").trim()) })
+          .join(" · "),
+        countryCode: String(entry.country_code || "").toLowerCase(),
+        country: String(entry.country || "")
+      })
+    }
+    options.sort(function(a, b) {
+      return a.label.toLowerCase().localeCompare(b.label.toLowerCase())
+    })
+    return options
+  }
+
+  // Legacy TSV shape.
   var rows = parseTable(raw)
   var result = []
   var seen = {}
   for (var i = 0; i < rows.length; i++) {
     var row = rows[i]
-    var config = stripConfigExtension(row.config_file || row.server || "")
+    var config = stripConfigExtension(row.config_file || row.server || row.id || "")
     if (!config || seen[config]) continue
     seen[config] = true
+    var legacyFlag = countryFlag(row.country_code)
     result.push({
       value: config,
-      label: config,
-      description: row.protocol ? String(row.protocol) : ""
+      label: (legacyFlag ? legacyFlag + " " : "") + config,
+      description: [row.country, protocolLabel(row.protocol)]
+        .filter(function(part) { return Boolean(part) }).join(" · "),
+      countryCode: String(row.country_code || "").toLowerCase(),
+      country: String(row.country || "")
     })
   }
   result.sort(function(a, b) {
     return a.label.toLowerCase().localeCompare(b.label.toLowerCase())
   })
   return result
+}
+
+function stripConfigExtension(value) {
+  return trim(value).replace(/\.(conf|ovpn)$/i, "")
+}
+
+// ---------------------------------------------------------------------------
+// Config-file protocol autodetection (mirrors vopono_core::util)
+
+function detectConfigProtocol(content) {
+  var text = cleanText(content)
+  if (!text.trim()) return ""
+  if (/(^|\n)\s*\[Interface\]/i.test(text)) {
+    if (/\b(Jc|Jmin|Jmax|S1|S2|H1|H2|H3|H4)\s*=/i.test(text)) return "AmneziaWG"
+    return "Wireguard"
+  }
+  if (/^client\b/m.test(text) || /^remote\s+\S+/m.test(text)
+      || /^dev\s+\S+/m.test(text) || /^proto\s+\S+/m.test(text)
+      || /<ca>/i.test(text)) {
+    return "OpenVpn"
+  }
+  return ""
+}
+
+// ---------------------------------------------------------------------------
+// Browser single-instance detection (mirrors vopono's list)
+
+function browserComm(command) {
+  var first = trim(command).split(/\s+/)[0] || ""
+  var word = first.replace(/^["']|["']$/g, "")
+  var base = word.slice(word.lastIndexOf("/") + 1).toLowerCase()
+  if (SINGLE_INSTANCE_BROWSERS.indexOf(base) >= 0) return base
+  return ""
 }
 
 function commandLabel(command) {
@@ -234,14 +451,24 @@ function booleanValue(value, fallback) {
 
 if (typeof module !== "undefined") {
   module.exports = {
+    SINGLE_INSTANCE_BROWSERS: SINGLE_INSTANCE_BROWSERS,
+    PROVIDER_CLI_NAMES: PROVIDER_CLI_NAMES,
     cleanText: cleanText,
     parseTable: parseTable,
     parseNamespaces: parseNamespaces,
     parseApplications: parseApplications,
-    parseStatusJson: parseStatusJson,
+    parseStatusDocument: parseStatusDocument,
+    parseStatusJson: function(raw) { return parseStatusDocument(raw).namespaces },
     mergeStatus: mergeStatus,
+    parseProviders: parseProviders,
     parseServers: parseServers,
+    parseServersTsv: function(raw) { return parseServers(raw) },
     stripConfigExtension: stripConfigExtension,
+    detectConfigProtocol: detectConfigProtocol,
+    browserComm: browserComm,
+    countryFlag: countryFlag,
+    formatDuration: formatDuration,
+    protocolLabel: protocolLabel,
     commandLabel: commandLabel,
     booleanValue: booleanValue
   }
