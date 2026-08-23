@@ -4,7 +4,7 @@
   "name": "Vopono",
   "version": "0.2.0",
   "author": "James McMurray",
-  "license": "GPL-3.0-or-later",
+  "license": "MIT",
   "description": "Launch and monitor applications through vopono VPN namespaces.",
   "kinds": [
     "bar-widget"

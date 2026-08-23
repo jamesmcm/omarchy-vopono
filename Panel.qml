@@ -996,8 +996,8 @@ Panel {
             }
 
             Repeater {
-              // Count-based model: delegates survive array mutations, which
-              // keeps a drag grab alive while rows reorder underneath it.
+              // Count-based model: delegates survive array mutations, so
+              // rows don't flicker when favourites are added or removed.
               model: service.routes.length
               delegate: CursorSurface {
                 id: favouriteRow
@@ -1013,50 +1013,26 @@ Panel {
                 foreground: root.foreground
                 accent: Color.accent
 
-                // Click-to-load + drag-to-reorder. Declared before the
-                // action buttons so they stack above it and receive their
-                // own clicks. (MarqueeText handles its own hover.)
+                // Click-to-load. Declared before the action buttons so they
+                // stack above it and receive their own clicks. (MarqueeText
+                // handles its own hover.)
+                // No drag handling: drags here would fight the panel's
+                // scrolling and steal hover from the row's MarqueeText.
+                // TODO: re-ordering favourites can come back later as an
+                // explicit control; VoponoService.moveRoute() already
+                // implements the underlying move.
                 MouseArea {
-                  id: favouriteDrag
+                  id: favouriteClick
                   anchors.fill: parent
                   hoverEnabled: true
                   cursorShape: Qt.PointingHandCursor
-                  property int dragIndex: index
-                  property real pressY: 0
-                  property bool dragging: false
-                  readonly property real rowStep: favouriteRow.height + favouritesSection.spacing
 
                   onEntered: {
                     root.cursorActive = true
                     root.cursorSection = "favourites"
                     root.cursorIndex = index
                   }
-                  onPressed: function(mouse) {
-                    dragIndex = index
-                    pressY = mapToItem(favouritesSection, mouse.x, mouse.y).y
-                    dragging = false
-                  }
-                  onPositionChanged: function(mouse) {
-                    if (!pressed || service.routes.length < 2) return
-                    var globalY = mapToItem(favouritesSection, mouse.x, mouse.y).y
-                    if (!dragging && Math.abs(globalY - pressY) > Style.space(8)) dragging = true
-                    if (!dragging) return
-
-                    var shift = Math.round((globalY - pressY) / rowStep)
-                    if (shift === 0) return
-                    var target = Math.max(0,
-                      Math.min(service.routes.length - 1, dragIndex + shift))
-                    if (target === dragIndex) return
-                    service.moveRoute(dragIndex, target)
-                    // Keep the pointer over the same visual row.
-                    pressY += (target - dragIndex) * rowStep
-                    dragIndex = target
-                    root.cursorActive = true
-                    root.cursorSection = "favourites"
-                    root.cursorIndex = dragIndex
-                  }
-                  onReleased: dragging = false
-                  onClicked: if (!dragging) root.loadFavouriteIntoForm(routeData)
+                  onClicked: root.loadFavouriteIntoForm(routeData)
                 }
 
                 Column {

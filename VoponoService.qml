@@ -937,7 +937,9 @@ Item {
     return true
   }
 
-  // Drag-to-reorder: move a favourite from one position to another.
+  // Move a favourite from one position to another. Not wired up in the
+  // panel right now (drag-to-reorder removed) — kept for a future
+  // re-order feature; see the TODO on the favourites MouseArea.
   function moveRoute(from, to) {
     var count = root.routes.length
     if (from === to || from < 0 || from >= count || to < 0 || to >= count) return false

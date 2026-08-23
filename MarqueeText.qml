@@ -56,13 +56,17 @@ Item {
     onLinkActivated: function(link) { root.linkActivated(link) }
   }
 
-  onHoveredChanged: if (!root._hot) label.x = 0
-
   SequentialAnimation {
     id: marquee
     running: root._hot && root._overflow > 0
     loops: Animation.Infinite
 
+    // Reset whenever scrolling stops (pointer left via either hover source,
+    // or the text stopped overflowing) so the next pass starts from the top.
+    onStopped: label.x = 0
+
+    // Both legs travel the same distance in the same time with linear
+    // easing, keeping a constant speed throughout the loop.
     NumberAnimation {
       target: label
       property: "x"
@@ -75,8 +79,8 @@ Item {
       target: label
       property: "x"
       to: 0
-      duration: Math.min(500, root._scrollDuration)
-      easing.type: Easing.OutCubic
+      duration: root._scrollDuration
+      easing.type: Easing.Linear
     }
     PauseAnimation { duration: 500 }
   }

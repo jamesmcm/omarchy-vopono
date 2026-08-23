@@ -158,7 +158,6 @@ With the panel open:
 * l launches the current form.
 * e saves the current form as a favourite.
 * a, p, and o open the application, provider, and protocol pickers.
-* x kills the VPN namespace under the cursor.
 * / opens the server search (or the custom-config picker when Custom is
   selected).
 * Tab/Shift+Tab switches between Omarchy bar panels.
