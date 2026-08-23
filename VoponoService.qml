@@ -101,10 +101,14 @@ Item {
     return result
   }
 
+  // Case-insensitive so legacy favourites ("AirVPN") and report values
+  // ("airvpn") resolve identically — the forwarding flag choice below
+  // depends on this lookup being robust to casing.
   function providerEntry(value) {
-    var wanted = String(value || "")
+    var wanted = String(value || "").trim().toLowerCase()
+    if (wanted === "") return null
     for (var i = 0; i < root.providers.length; i++) {
-      if (root.providers[i].value === wanted) return root.providers[i]
+      if (root.providers[i].value.toLowerCase() === wanted) return root.providers[i]
     }
     return null
   }
@@ -116,6 +120,18 @@ Item {
     if (wanted === "" || wanted === "custom") return String(value || "")
     for (var i = 0; i < root.providers.length; i++) {
       if (root.providers[i].value.toLowerCase() === wanted) return root.providers[i].label
+    }
+    return String(value || "")
+  }
+
+  // Canonical form used for state/storage: the provider report's value id,
+  // matched case-insensitively so legacy favourites stored as "AirVPN" or
+  // "airvpn" both resolve to the same entry (and keep pickers/toggles live).
+  function canonicalProviderValue(value) {
+    var wanted = String(value || "").trim().toLowerCase()
+    if (wanted === "" || wanted === "custom") return String(value || "")
+    for (var i = 0; i < root.providers.length; i++) {
+      if (root.providers[i].value.toLowerCase() === wanted) return root.providers[i].value
     }
     return String(value || "")
   }
@@ -794,11 +810,17 @@ Item {
   function finishFilePick(exitCode) {
     root.pickingCustomConfig = false
     var picked = String(filePickOutput.text || "").trim().split("\n")[0] || ""
-    if (exitCode !== 0 && picked === "") {
-      root.lastError = "Could not open the file picker."
+    // Empty output means the dialog was closed without a choice —
+    // `omarchy file select` exits 1 for that ("nothing picked"), which is a
+    // normal cancel, not an error. Any other non-zero exit is a real fault.
+    if (picked === "") {
+      if (exitCode !== 0 && exitCode !== 1) {
+        var details = String(filePickErrorOutput.text || "").trim()
+        root.lastError = "Could not open the file picker"
+          + (details !== "" ? ": " + details : ".")
+      }
       return
     }
-    if (picked === "") return // user cancelled
     root.customConfigPath = picked
     root.customConfigProtocol = ""
     if (!readConfigProcess.running) {
@@ -822,9 +844,10 @@ Item {
   function normalizeRoute(route) {
     if (!route || typeof route !== "object") return null
     var command = String(route.command || "").trim()
-    // Canonicalise provider casing on save/load so old favourites stored as
-    // "airvpn" and newer ones stored as "AirVPN" render (and match) the same.
-    var provider = root.canonicalProviderName(String(route.provider || "").trim())
+    // Store the canonical provider value (lowercase report id) so legacy
+    // favourites saved as "AirVPN" or "airvpn" behave identically; display
+    // names come from canonicalProviderName at render time.
+    var provider = root.canonicalProviderValue(String(route.provider || "").trim())
     var protocol = String(route.protocol || "").trim()
     var server = String(route.server || "").trim()
     var customConfig = String(route.customConfig || "").trim()
@@ -1215,7 +1238,10 @@ Item {
         id: filePickOutput
         waitForEnd: true
       }
-      stderr: StdioCollector { waitForEnd: true }
+      stderr: StdioCollector {
+        id: filePickErrorOutput
+        waitForEnd: true
+      }
       onExited: function(exitCode) { root.finishFilePick(exitCode) }
     }
 

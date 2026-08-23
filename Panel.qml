@@ -41,6 +41,29 @@ Panel {
   property string cursorSection: "header"
   property int cursorIndex: 0
 
+  // Panel resize (corner drag handles). Zero means "auto-size to content";
+  // manual sizes persist for the shell session and are clamped to the
+  // screen by the KeyboardPanel helpers. The card stays anchored to the bar
+  // on whichever side it lives, so dragging any corner grows away from the
+  // fixed edge automatically.
+  property real manualPanelWidth: 0
+  property real manualPanelHeight: 0
+  readonly property int minPanelWidth: Style.space(320)
+  readonly property int minPanelHeight: Style.space(240)
+
+  function effectivePanelWidth() {
+    var desired = root.manualPanelWidth > 0 ? root.manualPanelWidth : Style.space(390)
+    return panel.fittedContentWidth(desired)
+  }
+
+  function effectivePanelHeight(naturalHeight) {
+    if (root.manualPanelHeight > 0) {
+      var floor = panel.verticalContentInset + Style.space(160)
+      return Math.max(floor, panel.cappedContentHeight(root.manualPanelHeight))
+    }
+    return panel.fittedContentHeight(naturalHeight, Style.space(680))
+  }
+
   readonly property var applicationOptions: {
     var result = [{
       value: "__custom__",
@@ -304,7 +327,9 @@ Panel {
   // reuse a favourite's setup for a different server or application.
   function loadFavouriteIntoForm(route) {
     if (!route) return
-    var provider = service.canonicalProviderName(route.provider)
+    // Canonical value (lowercase report id) so providerEntry matches and
+    // the protocol/forwarding controls stay populated.
+    var provider = service.canonicalProviderValue(route.provider)
 
     // Application: prefer the registered desktop entry so label/description
     // stay accurate; fall back to the stored command.
@@ -329,6 +354,13 @@ Panel {
     root.resetServerInput()
     root.selectedServer = String(route.server || "")
     if (serverPicker) serverPicker.value = root.selectedServer
+
+    // Custom favourites carry their own config file; restore it so the form
+    // reflects the favourite rather than the previously picked file.
+    if (provider === "Custom") {
+      service.customConfigPath = String(route.customConfig || "")
+      service.customConfigProtocol = String(route.protocol || "")
+    }
 
     root.selectedForwarding = route.forwardingEnabled === true
     root.selectedForwardPort = Math.round(Number(route.forwardPort || 0)) || 0
@@ -493,6 +525,89 @@ Panel {
     }
   }
 
+  // Corner resize grip. Dragging adjusts the panel's manual size; the
+  // KeyboardPanel re-anchors the card from bar side + size, so the fixed
+  // edge stays glued to the bar whichever corner is dragged. Double-click
+  // returns to auto-size.
+  component ResizeCorner: MouseArea {
+    id: grip
+
+    property var targetPanel: null
+    property string corner: "bottomRight"
+    property point lastGlobal: Qt.point(0, 0)
+    property real startWidth: 0
+    property real startHeight: 0
+
+    width: Style.space(16)
+    height: Style.space(16)
+    z: 100
+    hoverEnabled: true
+    acceptedButtons: Qt.LeftButton
+    cursorShape: corner === "topLeft" || corner === "bottomRight"
+      ? Qt.SizeFDiagCursor : Qt.SizeBDiagCursor
+
+    // Declarative placement hugging the content corners (no imperative
+    // anchors, so reparenting through the panel's default alias is safe).
+    x: corner.indexOf("Left") >= 0 ? -Style.space(4) : parent.width - width + Style.space(4)
+    y: corner.indexOf("top") === 0 ? -Style.space(4) : parent.height - height + Style.space(4)
+
+    onPressed: function(mouse) {
+      // Window-space coordinates (mapToItem(null)) are stable while the
+      // card moves under the pointer.
+      lastGlobal = mapToItem(null, mouse.x, mouse.y)
+      startWidth = targetPanel.contentWidth
+      startHeight = targetPanel.contentHeight
+    }
+
+    onPositionChanged: function(mouse) {
+      if (!pressed || !targetPanel) return
+      var global = mapToItem(null, mouse.x, mouse.y)
+      var dx = global.x - lastGlobal.x
+      var dy = global.y - lastGlobal.y
+      lastGlobal = global
+
+      var minW = root.minPanelWidth
+      var minH = root.minPanelHeight
+      var maxW = Math.max(minW, targetPanel.availableCardWidth)
+      var maxH = Math.max(minH, targetPanel.availableCardHeight)
+      var w = corner.indexOf("Right") >= 0 ? startWidth + dx : startWidth - dx
+      var h = corner.indexOf("bottom") === 0 ? startHeight + dy : startHeight - dy
+      root.manualPanelWidth = Math.round(Math.min(maxW, Math.max(minW, w)))
+      root.manualPanelHeight = Math.round(Math.min(maxH, Math.max(minH, h)))
+    }
+
+    onDoubleClicked: {
+      root.manualPanelWidth = 0
+      root.manualPanelHeight = 0
+    }
+
+    // Diagonal grip dots; mirrored for the other diagonal.
+    Item {
+      anchors.centerIn: parent
+      width: Style.space(12)
+      height: Style.space(12)
+      rotation: corner === "topRight" || corner === "bottomLeft" ? 90 : 0
+      opacity: grip.containsMouse ? 0.85 : 0.35
+
+      Behavior on opacity {
+        NumberAnimation { duration: 100 }
+      }
+
+      Repeater {
+        model: 3
+        Rectangle {
+          required property int index
+          x: Style.space(1) + index * Style.space(3.5)
+          y: Style.space(1) + index * Style.space(3.5)
+          width: Style.space(2)
+          height: Style.space(2)
+          radius: 1
+          color: root.foreground
+        }
+      }
+    }
+  }
+
   KeyboardPanel {
     id: panel
     anchorItem: button
@@ -500,8 +615,8 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(390))
-    contentHeight: panel.fittedContentHeight(column.implicitHeight, Style.space(680))
+    contentWidth: root.effectivePanelWidth()
+    contentHeight: root.effectivePanelHeight(column.implicitHeight)
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -566,21 +681,25 @@ Panel {
                 width: parent.width
                 spacing: Style.spacing.md
 
-                Text {
-                  text: "󰦝"
-                  color: Color.accent
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.heading + 2
+                Image {
+                  id: logoImage
+                  source: Qt.resolvedUrl("assets/badge.png")
+                  fillMode: Image.PreserveAspectFit
+                  smooth: true
+                  mipmap: true
+                  asynchronous: true
+                  readonly property int pixelHeight: Math.round(Style.font.heading * 1.8)
+                  height: pixelHeight
+                  width: Math.round(pixelHeight * 636 / 726)
                   anchors.verticalCenter: parent.verticalCenter
                 }
 
                 Text {
-                  text: "Vopono"
+                  text: "vopono"
                   color: root.foreground
-                  font.family: root.fontFamily
+                  font.family: Style.resolvedFontFamily
                   font.pixelSize: Style.font.heading
                   font.bold: true
-                  font.letterSpacing: 0.5
                   anchors.verticalCenter: parent.verticalCenter
                 }
 
@@ -1206,7 +1325,10 @@ Panel {
               label: "Port forwarding"
               description: root.providerForwardingAutomatic
                 ? root.selectedProvider + " manages the forwarded port automatically."
-                : "Open a specific port through the tunnel (you choose the port)."
+                : (root.selectedProvider.toLowerCase() === "airvpn"
+                  ? "Open your own forwarded port through the tunnel"
+                    + " (add it at airvpn.org/ports first)."
+                  : "Open a specific port through the tunnel.")
               checked: root.selectedForwarding
               hasCursor: root.cursorActive && root.cursorSection === "launch"
               foreground: Color.popups.text
@@ -1351,6 +1473,9 @@ Panel {
           }
         }
       }
+
+      // Corner resize grips removed: layer-shell panels don't support
+      // client-driven resize here.
     }
   }
 }
