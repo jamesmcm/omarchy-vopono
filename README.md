@@ -3,6 +3,8 @@
 An Omarchy Quattro bar widget for routing individual applications through
 vopono VPN namespaces.
 
+![Vopono panel showing active VPN namespaces, favourites, and the launch form](preview.png)
+
 The plugin is intentionally a thin shell frontend:
 
 * Omarchy owns the bar, popup lifecycle, theme, keyboard focus, and desktop
@@ -15,10 +17,19 @@ The plugin is intentionally a thin shell frontend:
 Vopono **0.10.22 or newer** is required — for both the CLI and the privileged
 daemon — since the widget depends on the newer JSON interfaces; it checks
 both at startup and shows an "Update vopono" warning with restart hints when
-they are outdated. Install vopono and make sure the executable is on the
-shell's PATH. WireGuard tunnels need `wireguard-tools`; OpenVPN tunnels need
-`openvpn` — the widget checks both and tells you what is missing before
-launching. For launching from the widget, run the privileged daemon first:
+they are outdated. WireGuard tunnels need `wireguard-tools`; OpenVPN tunnels
+need `openvpn` — the widget checks both and tells you what is missing before
+launching.
+
+Install the dependencies with the Omarchy package helpers:
+
+~~~text
+omarchy pkg aur add vopono-bin
+omarchy pkg add wireguard-tools openvpn
+~~~
+
+Make sure the vopono executable is on the shell's PATH. For launching from
+the widget, run the privileged daemon first:
 
 ~~~text
 sudo systemctl enable --now vopono
@@ -125,6 +136,27 @@ omarchy plugin enable io.github.jamesmcm.vopono
 
 Add or move the widget with the normal Omarchy bar commands. The manifest
 defaults to the right section.
+
+## Remove
+
+~~~text
+omarchy plugin remove io.github.jamesmcm.vopono --yes
+~~~
+
+Or manually delete
+~/.config/omarchy/plugins/io.github.jamesmcm.vopono/, then run:
+
+~~~text
+omarchy-shell shell rescanPlugins
+~~~
+
+Removing the plugin leaves vopono, the daemon, and your saved favourites
+(~/.config/vopono/omarchy.json) untouched; delete that file separately if you
+also want to drop your favourites.
+
+## License
+
+MIT — see [LICENSE.md](LICENSE.md).
 
 ## Current vopono interface
 
