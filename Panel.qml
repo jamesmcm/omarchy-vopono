@@ -41,26 +41,13 @@ Panel {
   property string cursorSection: "header"
   property int cursorIndex: 0
 
-  // Panel resize (corner drag handles). Zero means "auto-size to content";
-  // manual sizes persist for the shell session and are clamped to the
-  // screen by the KeyboardPanel helpers. The card stays anchored to the bar
-  // on whichever side it lives, so dragging any corner grows away from the
-  // fixed edge automatically.
-  property real manualPanelWidth: 0
-  property real manualPanelHeight: 0
-  readonly property int minPanelWidth: Style.space(320)
-  readonly property int minPanelHeight: Style.space(240)
-
+  // Sizing helpers clamp against the available screen space for whichever
+  // side of the screen the bar lives on.
   function effectivePanelWidth() {
-    var desired = root.manualPanelWidth > 0 ? root.manualPanelWidth : Style.space(390)
-    return panel.fittedContentWidth(desired)
+    return panel.fittedContentWidth(Style.space(390))
   }
 
   function effectivePanelHeight(naturalHeight) {
-    if (root.manualPanelHeight > 0) {
-      var floor = panel.verticalContentInset + Style.space(160)
-      return Math.max(floor, panel.cappedContentHeight(root.manualPanelHeight))
-    }
     return panel.fittedContentHeight(naturalHeight, Style.space(680))
   }
 
@@ -219,6 +206,7 @@ Panel {
     if (!root.providerIsCustom) {
       root.service.refreshServers(root.selectedProvider, root.selectedProtocol)
     }
+    root.syncFormControls()
   }
 
   function selectProtocolDefaults() {
@@ -246,6 +234,7 @@ Panel {
     if (!root.providerIsCustom) {
       root.service.refreshServers(root.selectedProvider, root.selectedProtocol)
     }
+    root.syncFormControls()
   }
 
   function selectProtocol(value) {
@@ -253,6 +242,7 @@ Panel {
     root.resetServerInput()
     root.favouriteSaved = false
     root.service.refreshServers(root.selectedProvider, root.selectedProtocol)
+    root.syncFormControls()
   }
 
   function launchCurrent() {
@@ -353,7 +343,6 @@ Panel {
 
     root.resetServerInput()
     root.selectedServer = String(route.server || "")
-    if (serverPicker) serverPicker.value = root.selectedServer
 
     // Custom favourites carry their own config file; restore it so the form
     // reflects the favourite rather than the previously picked file.
@@ -369,6 +358,20 @@ Panel {
     if (!root.providerIsCustom) {
       root.service.refreshServers(root.selectedProvider, root.selectedProtocol)
     }
+    root.syncFormControls()
+  }
+
+  // The qs.Ui controls mutate their own value/text imperatively (picker
+  // selection, typing), which destroys any declarative binding we had on
+  // them. Whenever state is set programmatically, push it back onto the
+  // controls explicitly.
+  function syncFormControls() {
+    if (appPicker) appPicker.value = root.selectedAppId
+    if (customCommandField) customCommandField.text = root.selectedCommand
+    if (providerPicker) providerPicker.value = root.selectedProvider
+    if (protocolPicker) protocolPicker.value = root.selectedProtocol
+    if (serverPicker) serverPicker.value = root.selectedServer
+    if (portField) portField.value = root.selectedForwardPort
   }
 
   function copyErrorText() {
@@ -525,89 +528,6 @@ Panel {
     }
   }
 
-  // Corner resize grip. Dragging adjusts the panel's manual size; the
-  // KeyboardPanel re-anchors the card from bar side + size, so the fixed
-  // edge stays glued to the bar whichever corner is dragged. Double-click
-  // returns to auto-size.
-  component ResizeCorner: MouseArea {
-    id: grip
-
-    property var targetPanel: null
-    property string corner: "bottomRight"
-    property point lastGlobal: Qt.point(0, 0)
-    property real startWidth: 0
-    property real startHeight: 0
-
-    width: Style.space(16)
-    height: Style.space(16)
-    z: 100
-    hoverEnabled: true
-    acceptedButtons: Qt.LeftButton
-    cursorShape: corner === "topLeft" || corner === "bottomRight"
-      ? Qt.SizeFDiagCursor : Qt.SizeBDiagCursor
-
-    // Declarative placement hugging the content corners (no imperative
-    // anchors, so reparenting through the panel's default alias is safe).
-    x: corner.indexOf("Left") >= 0 ? -Style.space(4) : parent.width - width + Style.space(4)
-    y: corner.indexOf("top") === 0 ? -Style.space(4) : parent.height - height + Style.space(4)
-
-    onPressed: function(mouse) {
-      // Window-space coordinates (mapToItem(null)) are stable while the
-      // card moves under the pointer.
-      lastGlobal = mapToItem(null, mouse.x, mouse.y)
-      startWidth = targetPanel.contentWidth
-      startHeight = targetPanel.contentHeight
-    }
-
-    onPositionChanged: function(mouse) {
-      if (!pressed || !targetPanel) return
-      var global = mapToItem(null, mouse.x, mouse.y)
-      var dx = global.x - lastGlobal.x
-      var dy = global.y - lastGlobal.y
-      lastGlobal = global
-
-      var minW = root.minPanelWidth
-      var minH = root.minPanelHeight
-      var maxW = Math.max(minW, targetPanel.availableCardWidth)
-      var maxH = Math.max(minH, targetPanel.availableCardHeight)
-      var w = corner.indexOf("Right") >= 0 ? startWidth + dx : startWidth - dx
-      var h = corner.indexOf("bottom") === 0 ? startHeight + dy : startHeight - dy
-      root.manualPanelWidth = Math.round(Math.min(maxW, Math.max(minW, w)))
-      root.manualPanelHeight = Math.round(Math.min(maxH, Math.max(minH, h)))
-    }
-
-    onDoubleClicked: {
-      root.manualPanelWidth = 0
-      root.manualPanelHeight = 0
-    }
-
-    // Diagonal grip dots; mirrored for the other diagonal.
-    Item {
-      anchors.centerIn: parent
-      width: Style.space(12)
-      height: Style.space(12)
-      rotation: corner === "topRight" || corner === "bottomLeft" ? 90 : 0
-      opacity: grip.containsMouse ? 0.85 : 0.35
-
-      Behavior on opacity {
-        NumberAnimation { duration: 100 }
-      }
-
-      Repeater {
-        model: 3
-        Rectangle {
-          required property int index
-          x: Style.space(1) + index * Style.space(3.5)
-          y: Style.space(1) + index * Style.space(3.5)
-          width: Style.space(2)
-          height: Style.space(2)
-          radius: 1
-          color: root.foreground
-        }
-      }
-    }
-  }
-
   KeyboardPanel {
     id: panel
     anchorItem: button
@@ -623,6 +543,10 @@ Panel {
       anchors.fill: parent
       blocked: appPicker.popupOpen || providerPicker.popupOpen || protocolPicker.popupOpen
         || serverPicker.popupOpen || customCommandField.activeFocus
+      // Tab is deliberately NOT intercepted here: it drives native focus
+      // traversal through the panel's controls (pickers, toggle, port field,
+      // Launch/Save/Sync). Switching between bar panels is done by clicking
+      // another bar icon — the popout coordinator swaps instantly.
       onMoveRequested: function(dx, dy) {
         if (!root.cursorActive) root.cursorActive = true
         else root.moveCursor(dx, dy)
@@ -903,20 +827,8 @@ Panel {
                 id: namespaceRow
                 required property var modelData
                 required property int index
-                property bool rowHovered: false
                 width: activeSection.width
                 spacing: Style.spacing.xs
-
-                // Hover tracker for the marquee; declared first so the kill
-                // buttons above it keep receiving clicks.
-                MouseArea {
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  acceptedButtons: Qt.NoButton
-                  cursorShape: Qt.PointingHandCursor
-                  onEntered: namespaceRow.rowHovered = true
-                  onExited: namespaceRow.rowHovered = false
-                }
 
                 Row {
                   width: parent.width
@@ -961,7 +873,6 @@ Panel {
 
                 MarqueeText {
                   width: parent.width
-                  hovered: namespaceRow.rowHovered
                   color: {
                     var health = service.namespaceHealthFor(modelData.name)
                     return health && !health.connected && health.failures > 0
@@ -1085,33 +996,67 @@ Panel {
             }
 
             Repeater {
-              model: service.routes
+              // Count-based model: delegates survive array mutations, which
+              // keeps a drag grab alive while rows reorder underneath it.
+              model: service.routes.length
               delegate: CursorSurface {
                 id: favouriteRow
-                required property var modelData
                 required property int index
-                property bool rowHovered: false
+                readonly property var routeData: index >= 0 && index < service.routes.length
+                  ? service.routes[index] : null
+                visible: routeData !== null
                 width: favouritesSection.width
-                implicitHeight: favouriteColumn.implicitHeight + Style.spacing.md * 2
+                implicitHeight: routeData !== null
+                  ? favouriteColumn.implicitHeight + Style.spacing.md * 2 : 0
                 hasCursor: root.cursorActive && root.cursorSection === "favourites"
                   && root.cursorIndex === index
                 foreground: root.foreground
                 accent: Color.accent
 
-                // Declared before the action buttons so they stack above it
-                // and receive their own clicks.
+                // Click-to-load + drag-to-reorder. Declared before the
+                // action buttons so they stack above it and receive their
+                // own clicks. (MarqueeText handles its own hover.)
                 MouseArea {
+                  id: favouriteDrag
                   anchors.fill: parent
                   hoverEnabled: true
                   cursorShape: Qt.PointingHandCursor
+                  property int dragIndex: index
+                  property real pressY: 0
+                  property bool dragging: false
+                  readonly property real rowStep: favouriteRow.height + favouritesSection.spacing
+
                   onEntered: {
-                    favouriteRow.rowHovered = true
                     root.cursorActive = true
                     root.cursorSection = "favourites"
                     root.cursorIndex = index
                   }
-                  onExited: favouriteRow.rowHovered = false
-                  onClicked: root.loadFavouriteIntoForm(modelData)
+                  onPressed: function(mouse) {
+                    dragIndex = index
+                    pressY = mapToItem(favouritesSection, mouse.x, mouse.y).y
+                    dragging = false
+                  }
+                  onPositionChanged: function(mouse) {
+                    if (!pressed || service.routes.length < 2) return
+                    var globalY = mapToItem(favouritesSection, mouse.x, mouse.y).y
+                    if (!dragging && Math.abs(globalY - pressY) > Style.space(8)) dragging = true
+                    if (!dragging) return
+
+                    var shift = Math.round((globalY - pressY) / rowStep)
+                    if (shift === 0) return
+                    var target = Math.max(0,
+                      Math.min(service.routes.length - 1, dragIndex + shift))
+                    if (target === dragIndex) return
+                    service.moveRoute(dragIndex, target)
+                    // Keep the pointer over the same visual row.
+                    pressY += (target - dragIndex) * rowStep
+                    dragIndex = target
+                    root.cursorActive = true
+                    root.cursorSection = "favourites"
+                    root.cursorIndex = dragIndex
+                  }
+                  onReleased: dragging = false
+                  onClicked: if (!dragging) root.loadFavouriteIntoForm(routeData)
                 }
 
                 Column {
@@ -1125,8 +1070,7 @@ Panel {
 
                   MarqueeText {
                     width: parent.width
-                    text: modelData.name
-                    hovered: favouriteRow.rowHovered
+                    text: favouriteRow.routeData ? favouriteRow.routeData.name : ""
                     color: root.foreground
                     fontFamily: root.fontFamily
                     pixelSize: Style.font.body
@@ -1137,17 +1081,20 @@ Panel {
 
                   MarqueeText {
                     width: parent.width
-                    text: (modelData.provider === "Custom"
-                        ? "Custom · " + modelData.customConfig
-                        : service.canonicalProviderName(modelData.provider) + " · "
-                          + modelData.server + " · "
-                          + Parser.protocolLabel(modelData.protocol))
-                      + (modelData.forwardingEnabled
-                        ? (modelData.forwardPort > 0 && modelData.provider !== "Custom"
-                          ? " · port " + root.link(modelData.forwardPort) + " forwarded"
-                          : " · port forwarding")
-                        : "")
-                    hovered: favouriteRow.rowHovered
+                    text: {
+                      var r = favouriteRow.routeData
+                      if (!r) return ""
+                      return (r.provider === "Custom"
+                          ? "Custom · " + r.customConfig
+                          : service.canonicalProviderName(r.provider) + " · "
+                            + r.server + " · "
+                            + Parser.protocolLabel(r.protocol))
+                        + (r.forwardingEnabled
+                          ? (r.forwardPort > 0 && r.provider !== "Custom"
+                            ? " · port " + root.link(r.forwardPort) + " forwarded"
+                            : " · port forwarding")
+                          : "")
+                    }
                     color: Qt.darker(root.foreground, 1.4)
                     fontFamily: root.fontFamily
                     pixelSize: Style.font.caption
@@ -1164,14 +1111,14 @@ Panel {
                   anchors.verticalCenter: parent.verticalCenter
                   spacing: Style.spacing.xs
 
+                  // No hasCursor bindings: highlighting follows the pointer,
+                  // so only the button actually hovered lights up.
                   PanelActionButton {
                     iconText: "▶"
                     foreground: root.foreground
                     hoverColor: Color.accent
                     tooltipText: "Launch"
-                    hasCursor: root.cursorActive && root.cursorSection === "favourites"
-                      && root.cursorIndex === index
-                    onClicked: root.launchRoute(modelData)
+                    onClicked: root.launchRoute(favouriteRow.routeData)
                   }
 
                   PanelActionButton {
@@ -1179,8 +1126,6 @@ Panel {
                     foreground: root.foreground
                     hoverColor: root.urgent
                     tooltipText: "Remove favourite"
-                    hasCursor: root.cursorActive && root.cursorSection === "favourites"
-                      && root.cursorIndex === index
                     onClicked: {
                       service.removeRoute(index)
                       if (root.cursorSection === "favourites"
@@ -1341,6 +1286,7 @@ Panel {
             }
 
             NumberField {
+              id: portField
               width: parent.width
               visible: root.providerHasForwarding && root.selectedForwarding
                 && !root.providerForwardingAutomatic

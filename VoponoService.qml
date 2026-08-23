@@ -937,6 +937,18 @@ Item {
     return true
   }
 
+  // Drag-to-reorder: move a favourite from one position to another.
+  function moveRoute(from, to) {
+    var count = root.routes.length
+    if (from === to || from < 0 || from >= count || to < 0 || to >= count) return false
+    var next = root.routes.slice()
+    var moved = next.splice(from, 1)[0]
+    next.splice(to, 0, moved)
+    root.routes = next
+    root.saveRoutes()
+    return true
+  }
+
   // ------------------------------------------------------------- connectivity
 
   function namespaceHealthFor(id) {

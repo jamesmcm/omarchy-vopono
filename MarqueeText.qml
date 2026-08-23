@@ -20,6 +20,10 @@ Item {
 
   signal linkActivated(string link)
 
+  // Hover comes from the component itself so callers don't need to thread
+  // pointer state through their layouts.
+  readonly property bool _hot: root.hovered || internalHover.hovered
+
   readonly property real _overflow: Math.max(0, label.implicitWidth - width)
   readonly property int _scrollDuration: {
     if (_overflow <= 0) return 0
@@ -29,6 +33,11 @@ Item {
   implicitWidth: width
   implicitHeight: label.implicitHeight
   clip: true
+
+  HoverHandler {
+    id: internalHover
+    cursorShape: Qt.PointingHandCursor
+  }
 
   Text {
     id: label
@@ -43,15 +52,15 @@ Item {
     font.pixelSize: root.pixelSize
     font.bold: root.bold
     // Elide while idle; show everything while the marquee owns the line.
-    elide: root.hovered ? Text.ElideNone : Text.ElideRight
+    elide: root._hot ? Text.ElideNone : Text.ElideRight
     onLinkActivated: function(link) { root.linkActivated(link) }
   }
 
-  onHoveredChanged: if (!root.hovered) label.x = 0
+  onHoveredChanged: if (!root._hot) label.x = 0
 
   SequentialAnimation {
     id: marquee
-    running: root.hovered && root._overflow > 0
+    running: root._hot && root._overflow > 0
     loops: Animation.Infinite
 
     NumberAnimation {
