@@ -233,7 +233,7 @@ Item {
       ids.push(root.unhealthyNamespaces[i].name)
     }
     return "No connectivity through namespace " + ids.join(", ")
-      + ". Use Diagnose to investigate."
+      + ". Check journalctl -u vopono and your firewall rules."
   }
 
   readonly property string health: {
@@ -259,13 +259,6 @@ Item {
 
   readonly property string errorText: root.lastError !== "" ? root.lastError
     : (root.statusError !== "" ? root.statusError : root.serverError)
-
-  readonly property bool hasReportedError: root.errorText !== ""
-
-  readonly property string diagnoseScriptPath: {
-    var url = Qt.resolvedUrl("bin/diagnose-vopono").toString()
-    return url.indexOf("file://") === 0 ? url.slice("file://".length) : url
-  }
 
   function setting(name, fallback) {
     var value = root.settings ? root.settings[name] : undefined
@@ -1043,18 +1036,6 @@ Item {
 
   property var stopQueue: []
 
-  // ------------------------------------------------------------------ diagnose
-
-  // The script gathers facts headlessly, then hands everything to the
-  // default Omarchy coding agent, which launches its own window — no
-  // wrapper terminal needed.
-  function diagnose() {
-    if (diagnoseProcess.running) return
-    root.lastError = ""
-    diagnoseProcess.command = [root.diagnoseScriptPath]
-    diagnoseProcess.running = true
-  }
-
   // ------------------------------------------------------------------ objects
 
   Item {
@@ -1196,20 +1177,6 @@ Item {
       stdout: StdioCollector { waitForEnd: true }
       stderr: StdioCollector { waitForEnd: true }
       onExited: function(exitCode) { root.refreshProviders() }
-    }
-
-    Process {
-      id: diagnoseProcess
-      command: []
-      stdout: StdioCollector { waitForEnd: true }
-      stderr: StdioCollector {
-        onStreamFinished: {
-          // Terminal launchers emit harmless Wayland/platform warnings even
-          // when they succeed — don't surface them as errors.
-          var real = Parser.filterWaylandNoise(text)
-          if (real !== "") root.lastError = "Diagnose helper failed: " + real
-        }
-      }
     }
 
     Process {

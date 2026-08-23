@@ -712,16 +712,6 @@ Panel {
                   spacing: Style.spacing.xs
                   anchors.verticalCenter: parent.verticalCenter
 
-                  Button {
-                    id: diagnoseButton
-                    visible: service.installed && service.hasReportedError
-                    text: "Diagnose"
-                    foreground: root.foreground
-                    accent: Color.accent
-                    tooltipText: "Collect logs and ask the Omarchy AI agent"
-                    onClicked: service.diagnose()
-                  }
-
                   PanelActionButton {
                     iconText: "󰆏"
                     foreground: root.foreground

@@ -78,7 +78,7 @@ namespace details, and favourites remember your forwarding choice.
 The widget probes each active namespace with `vopono check <id> --json`
 (routed through the daemon) shortly after launch and then on a configurable
 interval. Healthy tunnels show their latency ("✓ 23 ms"); repeated failures
-raise a dismissible "No connectivity" error pointing at the Diagnose action.
+raise a dismissible "No connectivity" error.
 
 ## Favourites
 
@@ -97,25 +97,7 @@ country's flag emoji. Favourites live in `~/.config/vopono/omarchy.json`.
   is running, so traffic would never enter the namespace. The widget blocks
   those launches up front instead of letting vopono's warning scroll past.
 * **Dismissible errors** — every error notice has an ✕ that clears it and
-  refreshes status, plus a **Diagnose** button (see below).
-
-## Diagnose with the Omarchy AI
-
-The panel's **Diagnose** action runs `bin/diagnose-vopono`, which collects:
-
-* `vopono status --json`, `providers --json`, daemon/journal state
-* network namespace details, sysctl forwarding/rp_filter state
-* firewall rules on the host and inside each namespace (when passwordless
-  sudo is available; otherwise it prints the commands to run)
-
-and hands everything to the default coding agent (`omarchy agent`) together
-with the bundled `skills/diagnose-vopono/SKILL.md` playbook — the same flow as
-`omarchy agent crash`. To make the skill discoverable outside the plugin you
-can symlink it:
-
-~~~text
-ln -s ~/.config/omarchy/plugins/io.github.jamesmcm.vopono/skills/diagnose-vopono ~/.agents/skills/diagnose-vopono
-~~~
+  refreshes status, plus a copy button.
 
 ## Install
 

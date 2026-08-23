@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.jamesmcm.vopono",
   "name": "Vopono",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": "James McMurray",
   "license": "MIT",
   "description": "Launch and monitor applications through vopono VPN namespaces.",
@@ -90,7 +90,7 @@
       {
         "key": "omarchyBinary",
         "type": "string",
-        "label": "Omarchy CLI executable (terminal, file picker, agent)",
+        "label": "Omarchy CLI executable (terminal, file picker)",
         "defaultValue": "omarchy"
       }
     ]
