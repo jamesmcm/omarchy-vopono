@@ -12,19 +12,13 @@ var SINGLE_INSTANCE_BROWSERS = [
   "microsoft-edge", "microsoft-edge-stable"
 ]
 
-// providers --json reports lowercase ids; vopono exec expects the exact
-// enum casing for --provider.
-var PROVIDER_CLI_NAMES = {
-  privateinternetaccess: "PrivateInternetAccess",
-  mullvad: "Mullvad",
-  protonvpn: "ProtonVPN",
-  mozillavpn: "MozillaVPN",
-  azirevpn: "AzireVPN",
-  airvpn: "AirVPN",
-  ivpn: "IVPN",
-  nordvpn: "NordVPN",
-  warp: "Warp"
-}
+// The widget depends on JSON interfaces and daemon behaviour introduced in
+// this release; both the CLI and the daemon must be at least this version.
+var MINIMUM_VOPONO_VERSION = "0.10.22"
+
+// Provider values are passed straight through: vopono parses --provider
+// case-insensitively, so the lowercase ids reported by providers --json can
+// be used verbatim on the command line.
 
 // Canonical protocol names used by vopono exec --protocol.
 var PROTOCOL_LABELS = {
@@ -54,6 +48,68 @@ function isObject(value) {
 function numberValue(value, fallback) {
   var result = Number(value)
   return isFinite(result) ? result : fallback
+}
+
+// Numeric dotted-version compare: -1 when a < b, 0 when equal, 1 when a > b.
+// Non-numeric segments and missing segments count as 0.
+function compareVersions(a, b) {
+  var partsA = trim(a).split(".")
+  var partsB = trim(b).split(".")
+  var length = Math.max(partsA.length, partsB.length)
+  for (var i = 0; i < length; i++) {
+    var na = Math.round(numberValue(partsA[i], 0))
+    var nb = Math.round(numberValue(partsB[i], 0))
+    if (isNaN(na)) na = 0
+    if (isNaN(nb)) nb = 0
+    if (na < nb) return -1
+    if (na > nb) return 1
+  }
+  return 0
+}
+
+function isVersionAtLeast(version, minimum) {
+  var value = trim(version)
+  if (!value) return true // unknown → don't block, daemon compatibility flag covers it
+  return compareVersions(value, minimum) >= 0
+}
+
+// ---------------------------------------------------------------------------
+// check --json and exec --json documents
+
+// `vopono check <id> --json` → ConnectivityDocument. Returns null when the
+// namespace could not be probed at all.
+function parseCheckDocument(raw) {
+  var parsed = parseJsonDocument(raw)
+  if (!isObject(parsed) || !isObject(parsed.result)) return null
+  var result = parsed.result
+
+  var familyLatency = function(family) {
+    if (!isObject(family)) return null
+    return numberValue(family.latency_ms, -1) >= 0 ? numberValue(family.latency_ms, 0) : null
+  }
+  var dns = isObject(result.dns) ? result.dns : null
+  return {
+    id: String(result.id || ""),
+    connected: result.connected === true,
+    ipv4LatencyMs: familyLatency(result.ipv4),
+    ipv6LatencyMs: familyLatency(result.ipv6),
+    dnsOk: Boolean(dns && Array.isArray(dns.resolved_ips) && dns.resolved_ips.length > 0),
+    dnsLatencyMs: dns ? familyLatency(dns) : null
+  }
+}
+
+// First stdout line of `vopono exec --json` → launch report, null otherwise.
+function parseLaunchReport(line) {
+  var value = trim(line)
+  if (value.charAt(0) !== "{") return null
+  var parsed = parseJsonDocument(value)
+  if (!isObject(parsed) || parsed.event !== "launched") return null
+  var port = parsed.forwarded_port
+  return {
+    namespace: String(parsed.namespace || ""),
+    pid: parsed.pid === undefined || parsed.pid === null ? null : Number(parsed.pid),
+    forwardedPort: port === undefined || port === null ? "" : String(port)
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +262,10 @@ function normalizeNamespace(namespace) {
     ? formatDuration(namespace.uptime_seconds)
     : String(namespace.uptime || namespace.uptime_text || "")
 
+  var forwarding = isObject(namespace.port_forwarding) ? namespace.port_forwarding : null
+  var forwardedPorts = Array.isArray(namespace.forwarded_ports) ? namespace.forwarded_ports : []
+  var openPorts = Array.isArray(namespace.open_ports) ? namespace.open_ports : []
+
   return {
     name: String(namespace.name || namespace.namespace || namespace.id || ""),
     provider: String(namespace.provider || "Unknown"),
@@ -214,6 +274,13 @@ function normalizeNamespace(namespace) {
     countryCode: country.toLowerCase(),
     country: String(server.country || namespace.country || ""),
     uptime: uptime,
+    // Port forwarding state reported by the daemon (null when inactive).
+    forwardPort: forwarding && forwarding.port !== undefined && forwarding.port !== null
+      ? String(forwarding.port) : "",
+    forwardedPorts: forwardedPorts.map(function(port) { return String(port) }),
+    // Ports opened with --open-ports (e.g. AirVPN's user-chosen forwarding)
+    // land here rather than in port_forwarding.
+    openPorts: openPorts.map(function(port) { return String(port) }),
     applications: applications
   }
 }
@@ -258,6 +325,9 @@ function mergeStatus(namespaceRaw, applicationRaw) {
       countryCode: "",
       country: "",
       uptime: row.uptime,
+      forwardPort: "",
+      forwardedPorts: [],
+      openPorts: [],
       applications: []
     }
     byName[row.name] = namespace
@@ -276,6 +346,9 @@ function mergeStatus(namespaceRaw, applicationRaw) {
         countryCode: "",
         country: "",
         uptime: app.uptime,
+        forwardPort: "",
+        forwardedPorts: [],
+        openPorts: [],
         applications: []
       }
       byName[app.namespace] = target
@@ -308,7 +381,7 @@ function parseProviders(raw) {
     if (entry.configured !== true || count === 0) continue
 
     var id = String(entry.id || "").toLowerCase()
-    var cliName = PROVIDER_CLI_NAMES[id] || entry.name || id
+    if (!id) continue
     var protocols = []
     var sourceProtocols = Array.isArray(entry.protocols) ? entry.protocols : []
     for (var p = 0; p < sourceProtocols.length; p++) {
@@ -321,13 +394,24 @@ function parseProviders(raw) {
     if (protocols.length === 0) continue
 
     result.push({
-      value: cliName,
-      label: String(entry.name || cliName),
+      value: id,
+      label: String(entry.name || id),
       description: protocols.map(function(option) { return option.label }).join(" / ")
         + " · " + count + " configs",
       protocols: protocols,
       serverCount: count,
-      lastSync: String(entry.last_sync || "")
+      lastSync: String(entry.last_sync || ""),
+      portForwarding: entry.port_forwarding === true,
+      portForwardingAutomatic: entry.port_forwarding_automatic === true,
+      // Per-protocol forwarding availability (e.g. {openvpn: true}); absent
+      // entries fall back to the coarse provider-level flag.
+      forwardByProtocol: (function(source) {
+        var map = {}
+        if (isObject(source)) {
+          for (var key in source) map[String(key).toLowerCase()] = source[key] === true
+        }
+        return map
+      })(entry.port_forwarding_by_protocol)
     })
   }
   result.sort(function(a, b) { return a.label.localeCompare(b.label) })
@@ -428,6 +512,46 @@ function browserComm(command) {
   return ""
 }
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+// Which single-instance browser product does a command line (or a pgrep args
+// string) belong to? Longest name wins, so firefox-developer-edition is not
+// mistaken for plain firefox even though both binaries are called "firefox".
+// Distinct products (firefox vs its developer edition) use separate profiles
+// and do NOT conflict with each other.
+function browserProduct(text) {
+  var value = trim(text)
+  if (!value) return ""
+  var names = SINGLE_INSTANCE_BROWSERS.slice().sort(function(a, b) {
+    return b.length - a.length
+  })
+  for (var i = 0; i < names.length; i++) {
+    var pattern = new RegExp("(^|[ /\"'])" + escapeRegExp(names[i]) + "([ /\"']|$)")
+    if (pattern.test(value)) return names[i]
+  }
+  return ""
+}
+
+// ---------------------------------------------------------------------------
+// Noise filtering
+
+// Terminal launchers emit harmless Wayland/platform warnings on stderr even
+// when they succeed; keep them out of user-facing error messages.
+function filterWaylandNoise(text) {
+  var lines = cleanText(text).split("\n")
+  var kept = []
+  var noise = /(^Qt[:.]|wayland|wl_[a-z]+|xdg_wm_base|qt\.qpa|libEGL|MESA)/i
+  for (var i = 0; i < lines.length; i++) {
+    var line = trim(lines[i])
+    if (line === "") continue
+    if (noise.test(line)) continue
+    kept.push(line)
+  }
+  return kept.join("\n")
+}
+
 function commandLabel(command) {
   var value = trim(command)
   if (!value) return ""
@@ -452,7 +576,7 @@ function booleanValue(value, fallback) {
 if (typeof module !== "undefined") {
   module.exports = {
     SINGLE_INSTANCE_BROWSERS: SINGLE_INSTANCE_BROWSERS,
-    PROVIDER_CLI_NAMES: PROVIDER_CLI_NAMES,
+    MINIMUM_VOPONO_VERSION: MINIMUM_VOPONO_VERSION,
     cleanText: cleanText,
     parseTable: parseTable,
     parseNamespaces: parseNamespaces,
@@ -466,9 +590,15 @@ if (typeof module !== "undefined") {
     stripConfigExtension: stripConfigExtension,
     detectConfigProtocol: detectConfigProtocol,
     browserComm: browserComm,
+    browserProduct: browserProduct,
+    filterWaylandNoise: filterWaylandNoise,
     countryFlag: countryFlag,
     formatDuration: formatDuration,
     protocolLabel: protocolLabel,
+    compareVersions: compareVersions,
+    isVersionAtLeast: isVersionAtLeast,
+    parseCheckDocument: parseCheckDocument,
+    parseLaunchReport: parseLaunchReport,
     commandLabel: commandLabel,
     booleanValue: booleanValue
   }

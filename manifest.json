@@ -24,6 +24,8 @@
       "showActiveCount": true,
       "defaultProvider": "",
       "defaultProtocol": "",
+      "enableConnectivityCheck": true,
+      "connectivityIntervalSec": 30,
       "voponoBinary": "vopono",
       "omarchyBinary": "omarchy"
     },
@@ -51,6 +53,21 @@
         "type": "boolean",
         "label": "Show active namespace count",
         "defaultValue": true
+      },
+      {
+        "key": "enableConnectivityCheck",
+        "type": "boolean",
+        "label": "Check VPN namespace connectivity (via vopono check)",
+        "defaultValue": true
+      },
+      {
+        "key": "connectivityIntervalSec",
+        "type": "integer",
+        "label": "Connectivity check interval (seconds)",
+        "min": 10,
+        "max": 3600,
+        "step": 1,
+        "defaultValue": 30
       },
       {
         "key": "defaultProvider",

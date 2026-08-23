@@ -22,6 +22,9 @@ assert.deepEqual(parser.mergeStatus(namespaces, applications), [{
   countryCode: "",
   country: "",
   uptime: "12m",
+  forwardPort: "",
+  forwardedPorts: [],
+  openPorts: [],
   applications: [
     { id: "", pid: null, command: "firefox --private-window", uptime: "12m" },
     { id: "", pid: null, command: "steam", uptime: "4m" },
@@ -77,9 +80,9 @@ const statusDocument = parser.parseStatusDocument(JSON.stringify({
           uptime_seconds: 3318,
         },
       ],
-      port_forwarding: null,
-      open_ports: [],
-      forwarded_ports: [],
+      port_forwarding: { provider: "AirVPN", port: 47951, automatic: false },
+      open_ports: [47951],
+      forwarded_ports: [47951],
     },
   ],
 }))
@@ -95,6 +98,11 @@ assert.equal(namespace.server, "romania-ro-canes")
 assert.equal(namespace.countryCode, "ro")
 assert.equal(namespace.country, "Romania")
 assert.equal(namespace.uptime, "55m 18s")
+// Port forwarding state is surfaced for the netns details.
+assert.equal(namespace.forwardPort, "47951")
+assert.deepEqual(namespace.forwardedPorts, ["47951"])
+// Ports opened with --open-ports (AirVPN's manual flow) come through too.
+assert.deepEqual(namespace.openPorts, ["47951"])
 assert.equal(namespace.applications.length, 1)
 assert.deepEqual(namespace.applications[0], {
   id: "26933",
@@ -124,15 +132,21 @@ const providers = parser.parseProviders(JSON.stringify({
     { id: "mullvad", name: "Mullvad", protocols: ["wireguard"], sync_supported: true, requires_auth: true, port_forwarding: false, port_forwarding_automatic: false, configured: false, last_sync: null, server_count: 0 },
     { id: "airvpn", name: "AirVPN", protocols: ["openvpn", "wireguard"], sync_supported: true, requires_auth: true, port_forwarding: true, port_forwarding_automatic: false, configured: true, last_sync: "2026-08-22T18:45:35.601203482+00:00", server_count: 514 },
     { id: "mozillavpn", name: "Mozilla VPN", protocols: ["wireguard"], sync_supported: true, requires_auth: true, port_forwarding: false, port_forwarding_automatic: false, configured: true, last_sync: "2026-08-01T00:00:00+00:00", server_count: 12 },
+    { id: "azirevpn", name: "AzireVPN", protocols: ["wireguard"], sync_supported: true, requires_auth: true, port_forwarding: true, port_forwarding_automatic: true, configured: false, last_sync: null, server_count: 0 },
   ],
 }))
 
-// Only synced providers survive; ids map to vopono exec enum casing.
-assert.deepEqual(providers.map(function(provider) { return provider.value }), ["AirVPN", "MozillaVPN"])
+// Provider values pass through as reported: vopono parses --provider
+// case-insensitively, so lowercase ids go straight onto the command line.
+assert.deepEqual(providers.map(function(provider) { return provider.value }), ["airvpn", "mozillavpn"])
 const airvpn = providers[0]
 assert.equal(airvpn.label, "AirVPN")
 assert.deepEqual(airvpn.protocols.map(function(protocol) { return protocol.value }), ["OpenVpn", "Wireguard"])
 assert.equal(airvpn.serverCount, 514)
+// Port forwarding capability flags drive the widget's forwarding UI:
+// AirVPN needs a user-chosen port, PIA/AzireVPN manage it automatically.
+assert.equal(airvpn.portForwarding, true)
+assert.equal(airvpn.portForwardingAutomatic, false)
 
 // --- servers --json ---------------------------------------------------------
 
@@ -190,11 +204,89 @@ assert.equal(parser.browserComm("'google-chrome-stable' --flag"), "google-chrome
 assert.equal(parser.browserComm("firefox-developer-edition"), "firefox-developer-edition")
 assert.equal(parser.browserComm("kate file.txt"), "")
 
+// Products distinguish editions: both firefox packages ship a binary whose
+// comm is "firefox", but they use separate profiles and do NOT conflict.
+// Longest name wins so the developer edition is never mistaken for plain
+// firefox (and vice versa).
+assert.equal(parser.browserProduct("/usr/lib/firefox/firefox --new-window"), "firefox")
+assert.equal(parser.browserProduct(
+  "26933 /usr/lib/firefox-developer-edition/firefox".replace(/^\d+ /, "")
+), "firefox-developer-edition")
+assert.equal(parser.browserProduct("firefox-developer-edition --new-window"),
+  "firefox-developer-edition")
+assert.equal(parser.browserProduct("firefox --private-window"), "firefox")
+assert.equal(parser.browserProduct("chromium https://example.com"), "chromium")
+assert.equal(parser.browserProduct("/usr/bin/kate file.txt"), "")
+
+// --- stderr noise filtering --------------------------------------------------
+
+assert.equal(parser.filterWaylandNoise(
+  "wayland: failed to initialise\nActual error line"
+), "Actual error line")
+assert.equal(parser.filterWaylandNoise([
+  "Qt: Session management error",
+  "The Wayland experience experienced a wayland error",
+  "",
+  "vopono: missing config",
+].join("\n")), "vopono: missing config")
+assert.equal(parser.filterWaylandNoise("\n\n"), "")
+
+// --- check --json and exec --json -------------------------------------------
+
+const checkDoc = parser.parseCheckDocument(JSON.stringify({
+  version: 1,
+  result: {
+    id: "vo_ar_romania",
+    connected: true,
+    ipv4: { target: "1.1.1.1:443", latency_ms: 23 },
+    ipv6: { target: "[2606:4700:4700::1111]:443", error: "network unreachable" },
+    dns: { host: "one.one.one.one", resolved_ips: ["1.1.1.1"], latency_ms: 7 },
+  },
+}))
+assert.equal(checkDoc.id, "vo_ar_romania")
+assert.equal(checkDoc.connected, true)
+assert.equal(checkDoc.ipv4LatencyMs, 23)
+assert.equal(checkDoc.ipv6LatencyMs, null)
+assert.equal(checkDoc.dnsOk, true)
+assert.equal(checkDoc.dnsLatencyMs, 7)
+
+const failedCheck = parser.parseCheckDocument(JSON.stringify({
+  version: 1,
+  result: { id: "vo_x", connected: false, ipv4: { target: "1.1.1.1:443", error: "timed out" } },
+}))
+assert.equal(failedCheck.connected, false)
+assert.equal(failedCheck.ipv4LatencyMs, null)
+assert.equal(failedCheck.dnsOk, false)
+assert.equal(parser.parseCheckDocument("garbage"), null)
+
+const report = parser.parseLaunchReport(
+  '{"version":1,"event":"launched","namespace":"vo_air_romania","pid":26933,"forwarded_port":47951}'
+)
+assert.deepEqual(report, { namespace: "vo_air_romania", pid: 26933, forwardedPort: "47951" })
+assert.deepEqual(parser.parseLaunchReport('{"version":1,"event":"launched","namespace":"vo_x"}'),
+  { namespace: "vo_x", pid: null, forwardedPort: "" })
+// Application output after the report line must not parse as a report.
+assert.equal(parser.parseLaunchReport("some app output"), null)
+assert.equal(parser.parseLaunchReport('{"event":"other"}'), null)
+
 // --- misc -------------------------------------------------------------------
 
 assert.equal(parser.commandLabel("/usr/bin/firefox --private-window"), "firefox")
 assert.equal(parser.booleanValue("yes", false), true)
 assert.equal(parser.booleanValue("off", true), false)
+
+// Version floor: the widget requires vopono >= 0.10.22 for CLI and daemon.
+assert.equal(parser.MINIMUM_VOPONO_VERSION, "0.10.22")
+assert.equal(parser.compareVersions("0.10.21", "0.10.22"), -1)
+assert.equal(parser.compareVersions("0.10.22", "0.10.22"), 0)
+assert.equal(parser.compareVersions("0.10.23", "0.10.22"), 1)
+assert.equal(parser.compareVersions("0.9.9", "0.10.22"), -1)   // minor < minor
+assert.equal(parser.compareVersions("1.0", "0.10.22"), 1)
+assert.equal(parser.compareVersions("0.11", "0.10.22"), 1)
+assert.equal(parser.isVersionAtLeast("0.10.21", "0.10.22"), false)
+assert.equal(parser.isVersionAtLeast("0.10.22", "0.10.22"), true)
+assert.equal(parser.isVersionAtLeast("0.11.0", "0.10.22"), true)
+assert.equal(parser.isVersionAtLeast("", "0.10.22"), true)      // unknown → allowed
 
 const desktopEntry = desktop.parseDesktopEntry(
   "[Desktop Entry]\n"

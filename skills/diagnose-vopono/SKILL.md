@@ -32,6 +32,27 @@ collects:
 If you have no facts file, gather the same items yourself before theorising.
 Ask for the exact command that failed and what the user expected to happen.
 
+## Where the bugs might live — file issues or PRs upstream
+
+The two codebases involved are both on GitHub; once you have pinned a bug to
+one of them, fix it at the source and raise a PR (the users are the
+maintainers):
+
+- **This Omarchy plugin** (QML widget: launch form, favourites, status,
+  diagnostics glue): <https://github.com/jamesmcm/omarchy-vopono>
+- **vopono itself** (Rust CLI + privileged daemon: namespaces, firewall,
+  sync, providers): <https://github.com/jamesmcm/vopono>
+
+How to attribute a fault:
+
+- Wrong flags passed to `vopono exec`, mangled JSON parsing, UI/state bugs →
+  the plugin repo.
+- Daemon crashes, wrong exit codes, missing/incorrect JSON fields,
+  namespace/firewall/DNS setup faults, sync failures → the vopono repo.
+- Check the vopono version first (`vopono --version`, daemon version in the
+  facts bundle); if the behaviour was already fixed upstream, say so and
+  point at the upgrade instead of patching around it.
+
 ## Rule out the boring causes first
 
 1. **Daemon down.** `/run/vopono.sock` missing means `sudo systemctl enable

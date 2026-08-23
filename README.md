@@ -12,18 +12,22 @@ The plugin is intentionally a thin shell frontend:
 
 ## Requirements
 
-Install vopono and make sure the executable is on the shell's PATH. WireGuard
-tunnels need `wireguard-tools`; OpenVPN tunnels need `openvpn` — the widget
-checks both and tells you what is missing before launching. For launching from
-the widget, run the privileged daemon first:
+Vopono **0.10.22 or newer** is required — for both the CLI and the privileged
+daemon — since the widget depends on the newer JSON interfaces; it checks
+both at startup and shows an "Update vopono" warning with restart hints when
+they are outdated. Install vopono and make sure the executable is on the
+shell's PATH. WireGuard tunnels need `wireguard-tools`; OpenVPN tunnels need
+`openvpn` — the widget checks both and tells you what is missing before
+launching. For launching from the widget, run the privileged daemon first:
 
 ~~~text
 sudo systemctl enable --now vopono
 ~~~
 
-The widget deliberately refuses to launch when /run/vopono.sock is absent.
-This prevents a Quickshell click from falling through to vopono's interactive
-sudo path.
+The daemon is the main way to run applications through vopono, so its absence
+is always called out prominently. The widget deliberately refuses to launch
+when /run/vopono.sock is absent — this prevents a Quickshell click from
+falling through to vopono's interactive sudo path.
 
 ## Providers and servers
 
@@ -34,10 +38,36 @@ detected from the config contents. Protocol options come from each provider's
 own capability report, and servers are chosen from a searchable list of that
 provider's synced configs (with country flags where vopono reports them).
 
-If your provider is missing from the list, sync it: the **Sync** button opens
-a floating terminal running `vopono sync <provider> --protocol <protocol>` so
-interactive credential prompts work. Freshly synced configs appear after a few
-seconds without any action.
+If your provider is missing from the list, sync it: the **Sync** button runs
+plain `vopono sync` in a floating terminal, whose interactive TUI lets you
+choose any provider and protocol — including first-time setup for providers
+that aren't configured yet. vopono stamps `~/.config/vopono/.last-sync` when
+a sync finishes; the widget watches that file and adds fresh configs to the
+pickers automatically.
+
+## Port forwarding
+
+Providers that support port forwarding show a toggle in the launch form —
+driven by the per-protocol capability map from `providers --json`, so e.g.
+AirVPN over WireGuard vs OpenVPN is handled exactly. Two shapes are
+supported:
+
+* **Automatic** (PIA, AzireVPN…): the tunnel is launched with
+  `--port-forwarding` and vopono obtains the port itself. The assigned port
+  is shown right after launch and in the active namespace details.
+* **Manual** (AirVPN): a port field appears and the launch uses
+  `--open-ports <port>`; AirVPN users must add the port in their panel at
+  airvpn.org/ports/ first (the form links to it).
+
+Forwarded ports reported by `vopono status --json` are shown in the active
+namespace details, and favourites remember your forwarding choice.
+
+## Namespace health
+
+The widget probes each active namespace with `vopono check <id> --json`
+(routed through the daemon) shortly after launch and then on a configurable
+interval. Healthy tunnels show their latency ("✓ 23 ms"); repeated failures
+raise a dismissible "No connectivity" error pointing at the Diagnose action.
 
 ## Favourites
 
@@ -119,12 +149,16 @@ With the panel open:
 
 * Esc closes it.
 * j/k or Up/Down moves through active namespaces and favourites.
-* Enter launches the selected favourite or the current form.
+* Enter loads the selected favourite into the launch form (the ▶ button on a
+  favourite launches it directly).
+* x kills the hovered running application / namespace (also via the ✕ and
+  Kill-all buttons in the ACTIVE section).
 * r refreshes status (silently — there is no busy state).
-* s opens the sync terminal for the selected provider/protocol.
+* s opens the sync terminal (`vopono sync`, choose providers in its TUI).
 * l launches the current form.
 * e saves the current form as a favourite.
 * a, p, and o open the application, provider, and protocol pickers.
+* x kills the VPN namespace under the cursor.
 * / opens the server search (or the custom-config picker when Custom is
   selected).
 * Tab/Shift+Tab switches between Omarchy bar panels.

@@ -22,14 +22,18 @@ Item {
   readonly property string routesPath: root.routeDirectory + "/omarchy.json"
 
   property bool installed: false
+  property string installedVersion: ""
   property bool versionChecked: false
   property bool legacyStatusFallbackUsed: false
   property bool daemonAvailable: false
   property string daemonVersion: ""
   property bool daemonCompatible: true
   property bool launching: false
-  property bool syncing: false
-  property int syncRefreshAttempts: 0
+  // True while a `vopono sync` terminal is out there and we are waiting for
+  // new configs to show up in the provider report.
+  property bool awaitingSync: false
+  property string syncBaselineSignature: ""
+  property string earlyConnectivityTarget: ""
   property string lastError: ""
   property string statusError: ""
   property string serverError: ""
@@ -51,8 +55,21 @@ Item {
   property string customConfigProtocol: ""
   property bool pickingCustomConfig: false
 
+  // Namespace health via `vopono check <id> --json` (daemon-forwarded).
+  readonly property bool connectivityEnabled: Parser.booleanValue(root.setting("enableConnectivityCheck", true), true)
+  readonly property int connectivityIntervalSec: Math.max(10, Number(root.setting("connectivityIntervalSec", 30)))
+  // namespace id → { connected: bool, latencyMs: number|null, failures: int }
+  property var namespaceHealth: ({})
+  property var connectivityQueue: []
+  property string connectivityTarget: ""
+  property bool connectivityChecking: false
+
   property bool routeDirectoryReady: false
   property string pendingRoutesText: ""
+  // Report from `exec --json` for the most recent launch (namespace, PID,
+  // and — for automatic providers — the port vopono obtained). Null until a
+  // report arrives; replaced by each subsequent launch.
+  property var lastLaunchReport: null
   property string legacyNamespaceOutput: ""
   property string legacyApplicationOutput: ""
   property int pendingLegacyParts: 0
@@ -92,6 +109,27 @@ Item {
     return null
   }
 
+  // Display name for a provider value, matched case-insensitively against
+  // the provider report ("airvpn" → "AirVPN"). Falls back to the input.
+  function canonicalProviderName(value) {
+    var wanted = String(value || "").trim().toLowerCase()
+    if (wanted === "" || wanted === "custom") return String(value || "")
+    for (var i = 0; i < root.providers.length; i++) {
+      if (root.providers[i].value.toLowerCase() === wanted) return root.providers[i].label
+    }
+    return String(value || "")
+  }
+
+  // Signature of the synced-provider report, used to notice when a running
+  // `vopono sync` has produced new configs.
+  function providersSignature() {
+    var parts = []
+    for (var i = 0; i < root.providers.length; i++) {
+      parts.push(root.providers[i].value + ":" + root.providers[i].serverCount)
+    }
+    return parts.join(",")
+  }
+
   function protocolOptions(provider) {
     var entry = root.providerEntry(provider)
     if (entry) return entry.protocols
@@ -124,6 +162,25 @@ Item {
     return String(protocol || "") === "OpenVpn"
   }
 
+  // Version floor: the widget depends on JSON interfaces and daemon behaviour
+  // from vopono 0.10.22 — both the CLI and the privileged daemon must be at
+  // least this version.
+  readonly property string minimumVersion: Parser.MINIMUM_VOPONO_VERSION
+  readonly property bool cliTooOld: root.installed && root.installedVersion !== ""
+    && !Parser.isVersionAtLeast(root.installedVersion, root.minimumVersion)
+  readonly property bool daemonTooOld: root.daemonAvailable && root.daemonVersion !== ""
+    && !Parser.isVersionAtLeast(root.daemonVersion, root.minimumVersion)
+  readonly property string versionProblem: {
+    if (!root.installed) return ""
+    if (root.cliTooOld) return "Vopono " + root.minimumVersion + "+ is required (found CLI "
+      + root.installedVersion + "). Update it and restart the daemon."
+    if (root.daemonAvailable && !root.daemonCompatible) return "The running vopono daemon is"
+      + " incompatible with this client. Restart it with: sudo systemctl restart vopono"
+    if (root.daemonTooOld) return "The running vopono daemon is outdated (" + root.daemonVersion
+      + "); " + root.minimumVersion + "+ is required. Restart it with: sudo systemctl restart vopono"
+    return ""
+  }
+
   readonly property string dependencyProblem: {
     if (!root.installed) return ""
     var needsWireguard = false
@@ -142,8 +199,31 @@ Item {
   readonly property int activeCount: root.namespaces.length
   // Overall widget health. Named "health" because Item already has a state
   // property.
+  // Namespaces failing the connectivity check repeatedly (>= 2 probes).
+  readonly property var unhealthyNamespaces: {
+    var result = []
+    for (var i = 0; i < root.namespaces.length; i++) {
+      var id = root.namespaces[i].name
+      var health = root.namespaceHealth[id]
+      if (health && health.failures >= 2) result.push(root.namespaces[i])
+    }
+    return result
+  }
+
+  readonly property string connectivityProblem: {
+    if (root.unhealthyNamespaces.length === 0) return ""
+    var ids = []
+    for (var i = 0; i < root.unhealthyNamespaces.length; i++) {
+      ids.push(root.unhealthyNamespaces[i].name)
+    }
+    return "No connectivity through namespace " + ids.join(", ")
+      + ". Use Diagnose to investigate."
+  }
+
   readonly property string health: {
     if (!root.installed) return "missing"
+    if (root.versionProblem !== "") return "outdated"
+    if (root.connectivityProblem !== "") return "unhealthy"
     if (root.dependencyProblem !== "") return "dependencies"
     if (root.lastError !== "" || root.statusError !== "") return "error"
     if (!root.daemonAvailable) return "daemon"
@@ -153,6 +233,8 @@ Item {
   // Background refreshes stay silent; only real states reach the label.
   readonly property string stateText: {
     if (root.health === "missing") return "Vopono not installed"
+    if (root.health === "outdated") return "Update vopono"
+    if (root.health === "unhealthy") return "Connectivity issues"
     if (root.health === "dependencies") return root.dependencyProblem
     if (root.health === "daemon") return "Daemon unavailable"
     if (root.health === "error") return "Needs attention"
@@ -178,7 +260,23 @@ Item {
     root.lastError = ""
     root.statusError = ""
     root.serverError = ""
+    root.connectivityFailuresDismissed()
     root.refresh()
+  }
+
+  function connectivityFailuresDismissed() {
+    var next = {}
+    for (var id in root.namespaceHealth) {
+      var entry = root.namespaceHealth[id]
+      // Keep the latest verdict but forget the failure streak so a single
+      // bad probe does not keep the error state alive after a dismiss.
+      next[id] = {
+        connected: entry.connected,
+        latencyMs: entry.latencyMs,
+        failures: entry.connected ? 0 : Math.min(entry.failures, 1)
+      }
+    }
+    root.namespaceHealth = next
   }
 
   // ------------------------------------------------------------------ probes
@@ -205,6 +303,33 @@ Item {
   function finishProviders(exitCode) {
     if (exitCode !== 0) return
     root.providers = Parser.parseProviders(providersOutput.text)
+
+    // With display names available, canonicalise provider casing on saved
+    // favourites (older entries may hold lowercase ids).
+    root.recanonicalizeRoutes()
+
+    // A `vopono sync` is running: the moment new configs show up in the
+    // provider report (stamp watch or a routine poll) we finish the wait.
+    if (root.awaitingSync && root.providersSignature() !== root.syncBaselineSignature) {
+      root.finishSync()
+    }
+  }
+
+  function recanonicalizeRoutes() {
+    var next = []
+    var changed = false
+    for (var i = 0; i < root.routes.length; i++) {
+      var normalized = root.normalizeRoute(root.routes[i])
+      if (!normalized) { changed = true; continue }
+      var before = JSON.stringify(root.routes[i])
+      var after = JSON.stringify(normalized)
+      if (before !== after) changed = true
+      next.push(normalized)
+    }
+    if (changed) {
+      root.routes = next
+      root.saveRoutes()
+    }
   }
 
   function refreshStatus() {
@@ -333,8 +458,21 @@ Item {
 
   function dependencyGate(provider, protocol) {
     if (!root.installed) return "Vopono is not installed or not on PATH."
+    if (root.cliTooOld) {
+      return "Vopono " + root.minimumVersion + "+ is required (found CLI "
+        + root.installedVersion + "). Update it and try again."
+    }
     if (!root.daemonAvailable) {
-      return "Vopono daemon isn't running. Enable it with: sudo systemctl enable --now vopono"
+      return "The vopono daemon isn't running — it is the main way to launch"
+        + " applications through vopono. Enable it with: sudo systemctl enable --now vopono"
+    }
+    if (!root.daemonCompatible && root.daemonVersion !== "") {
+      return "The running vopono daemon is incompatible with this client."
+        + " Restart it with: sudo systemctl restart vopono"
+    }
+    if (root.daemonTooOld) {
+      return "The running vopono daemon is outdated (" + root.daemonVersion
+        + "); " + root.minimumVersion + "+ is required. Restart it with: sudo systemctl restart vopono"
     }
     if (root.usesWireguard(provider, protocol) && !root.hasWireguardTools) {
       return "wireguard-tools is required for WireGuard tunnels. Install it with: sudo pacman -S wireguard-tools"
@@ -347,24 +485,15 @@ Item {
 
   // ------------------------------------------------------------ browser guard
 
-  function voponoManagedPids() {
-    var pids = {}
-    for (var i = 0; i < root.namespaces.length; i++) {
-      var applications = root.namespaces[i].applications || []
-      for (var j = 0; j < applications.length; j++) {
-        var pid = Number(applications[j].pid)
-        if (pid > 0) pids[pid] = true
-      }
-    }
-    return pids
-  }
-
   // Blocks browsers that are already running on the host: vopono would only
   // warn while the app silently rejoined the existing (non-VPN) process.
-  function checkBrowserBeforeLaunch(comm, callback) {
-    var candidates = [comm]
-    if (comm.length > 15) candidates.push(comm.slice(0, 15))
-    root.browserCheckQueue = candidates
+  // Identity is per product (firefox vs firefox-developer-edition do not
+  // conflict — they run separate profiles), matched against full process
+  // command lines rather than the shared "firefox" comm name.
+  function checkBrowserBeforeLaunch(comm, product, callback) {
+    root.browserCheckProduct = product
+    root.browserCheckQueue = [comm]
+    if (comm.length > 15) root.browserCheckQueue.push(comm.slice(0, 15))
     root.browserCheckCallback = callback
     root.nextBrowserCheck()
   }
@@ -377,48 +506,61 @@ Item {
       return
     }
     var comm = root.browserCheckQueue.shift()
-    browserCheckProcess.command = ["pgrep", "-x", comm]
+    browserCheckProcess.command = ["pgrep", "-a", "-x", comm]
     browserCheckProcess.running = true
   }
 
   property var browserCheckQueue: []
   property var browserCheckCallback: null
+  property string browserCheckProduct: ""
 
   function finishBrowserCheck() {
-    var pids = []
     var text = String(browserCheckOutput.text || "").trim()
-    if (text !== "") pids = text.split("\n")
-    if (pids.length > 0) {
-      var managed = root.voponoManagedPids()
-      var outside = []
-      for (var i = 0; i < pids.length; i++) {
-        var pid = Number(pids[i])
-        if (pid > 0 && !managed[pid]) outside.push(pid)
+    if (text !== "") {
+      var lines = text.split("\n")
+      var conflicts = []
+      for (var i = 0; i < lines.length; i++) {
+        var line = String(lines[i]).trim()
+        if (line === "") continue
+        // pgrep -a prints "<pid> <full command line>".
+        var separator = line.indexOf(" ")
+        if (separator <= 0) continue
+        var args = line.slice(separator + 1)
+        if (Parser.browserProduct(args) === root.browserCheckProduct) {
+          conflicts.push(line.slice(0, separator))
+        }
       }
-      var callback = root.browserCheckCallback
-      root.browserCheckCallback = null
-      if (callback) {
-        callback({
-          comm: String(browserCheckProcess.command[2] || ""),
-          outsidePids: outside,
-          totalPids: pids.length
-        })
+      if (conflicts.length > 0) {
+        var callback = root.browserCheckCallback
+        root.browserCheckCallback = null
+        if (callback) {
+          callback({
+            product: root.browserCheckProduct,
+            outsidePids: conflicts,
+            totalPids: lines.length
+          })
+        }
+        return
       }
-      return
     }
     root.nextBrowserCheck()
   }
 
   // ------------------------------------------------------------------- launch
 
-  function launch(applicationCommand, appLabel, provider, protocol, server, customConfig) {
-    var commandText = String(applicationCommand || "").trim()
-    var providerText = String(provider || "").trim()
-    var serverText = String(server || "").trim()
-    var configPath = String(customConfig || root.customConfigPath || "").trim()
+  // spec: { command, label, provider, protocol, server, customConfig,
+  //         forwardingEnabled, forwardPort }
+  function launch(spec) {
+    spec = spec || {}
+    var commandText = String(spec.command || "").trim()
+    var providerText = String(spec.provider || "").trim()
+    var serverText = String(spec.server || "").trim()
+    var configPath = String(spec.customConfig || root.customConfigPath || "").trim()
+    var forwardingEnabled = spec.forwardingEnabled === true
+    var forwardPort = Math.round(Number(spec.forwardPort || 0))
     // Custom configs may not have a detected protocol; fall back to the
     // detection result so dependency checks still apply.
-    var protocolText = String(protocol || "").trim()
+    var protocolText = String(spec.protocol || "").trim()
     if (providerText === "Custom" && !protocolText) {
       protocolText = String(root.customConfigProtocol || "").trim()
     }
@@ -445,30 +587,43 @@ Item {
       root.lastError = "Choose a synced server."
       return false
     }
+    if (forwardingEnabled && !forwardPort && !root.providerPortForwardingAutomatic(providerText)) {
+      root.lastError = "Enter the port to forward."
+      return false
+    }
 
     var comm = Parser.browserComm(commandText)
     if (comm !== "") {
-      root.checkBrowserBeforeLaunch(comm, function(detection) {
+      var product = Parser.browserProduct(commandText)
+      root.checkBrowserBeforeLaunch(comm, product, function(detection) {
         if (detection) {
           if (detection.outsidePids.length > 0) {
-            root.lastError = "Cannot launch " + comm + ": it is already running outside the VPN"
+            root.lastError = "Cannot launch " + product + ": it is already running outside the VPN"
               + " (PID " + detection.outsidePids.join(", ") + "). The window would rejoin that process"
               + " instead of using the tunnel. Close it first or choose a different browser."
           } else {
-            root.lastError = "Cannot launch " + comm + ": it is already running through another"
+            root.lastError = "Cannot launch " + product + ": it is already running through another"
               + " vopono namespace. The new window would rejoin that process."
           }
           return
         }
-        root.startLaunchJob(commandText, appLabel, providerText, protocolText, serverText, configPath)
+        root.startLaunchJob(commandText, spec.label, providerText, protocolText,
+          serverText, configPath, forwardingEnabled, forwardPort)
       })
       return true
     }
 
-    return root.startLaunchJob(commandText, appLabel, providerText, protocolText, serverText, configPath)
+    return root.startLaunchJob(commandText, spec.label, providerText, protocolText,
+      serverText, configPath, forwardingEnabled, forwardPort)
   }
 
-  function startLaunchJob(commandText, appLabel, providerText, protocolText, serverText, configPath) {
+  function providerPortForwardingAutomatic(providerValue) {
+    var entry = root.providerEntry(providerValue)
+    return Boolean(entry && entry.portForwardingAutomatic)
+  }
+
+  function startLaunchJob(commandText, appLabel, providerText, protocolText,
+                          serverText, configPath, forwardingEnabled, forwardPort) {
     var command = [root.binary, "exec"]
     if (providerText === "Custom") {
       command.push("--custom", configPath)
@@ -477,6 +632,21 @@ Item {
       command.push("--provider", providerText)
       if (protocolText) command.push("--protocol", root.protocolCliValue(protocolText))
       if (serverText) command.push("--server", serverText)
+    }
+    // Port forwarding comes in two shapes: providers that manage the port
+    // themselves (PIA, AzireVPN…) take --port-forwarding; others (AirVPN)
+    // need the user's port opened via --open-ports.
+    if (forwardingEnabled) {
+      if (!root.providerPortForwardingAutomatic(providerText)) {
+        command.push("--open-ports", String(forwardPort))
+      } else {
+        command.push("--port-forwarding")
+      }
+    }
+    // Ask for a machine-readable launch report (namespace, PID, forwarded
+    // port) as the first stdout line so we can bind the launch immediately.
+    if (root.installed && Parser.isVersionAtLeast(root.installedVersion, root.minimumVersion)) {
+      command.push("--json")
     }
     command.push(commandText)
 
@@ -491,14 +661,34 @@ Item {
     root.launchJobs = root.launchJobs.concat([job])
     root.launching = true
     root.lastError = ""
+    root.lastLaunchReport = null
     job.running = true
     return true
   }
 
+  function providerForwardingFor(providerValue, protocolValue) {
+    var entry = root.providerEntry(providerValue)
+    if (!entry) return false
+    var map = entry.forwardByProtocol
+    if (map) {
+      var key = String(protocolValue || "").toLowerCase()
+      if (map[key] !== undefined) return map[key]
+    }
+    return entry.portForwarding === true
+  }
+
   function launchRoute(route) {
     if (!route) return false
-    return root.launch(route.command, route.name, route.provider, route.protocol,
-      route.server, route.customConfig)
+    return root.launch({
+      command: route.command,
+      label: route.name,
+      provider: route.provider,
+      protocol: route.protocol,
+      server: route.server,
+      customConfig: route.customConfig,
+      forwardingEnabled: route.forwardingEnabled === true,
+      forwardPort: route.forwardPort || 0
+    })
   }
 
   function launchJobStarted(job) {
@@ -509,7 +699,7 @@ Item {
 
   function launchJobFinished(job, exitCode) {
     if (exitCode !== 0) {
-      var details = String(job.errorText || job.outputText || "").trim()
+      var details = String(job.errorText || "").trim()
       root.lastError = "Failed to launch " + job.appLabel
         + (details !== "" ? ": " + details : " (vopono exited " + exitCode + ")")
     }
@@ -525,51 +715,63 @@ Item {
     })
   }
 
+  // First line of `vopono exec --json` output: the launch report binding the
+  // new application to its namespace, PID, and forwarded port. Everything
+  // after it is the application's own stdout and is ignored.
+  function handleLaunchOutput(job, line) {
+    if (job.reportSeen) return
+    var report = Parser.parseLaunchReport(line)
+    if (!report || !report.namespace) return
+    job.reportSeen = true
+    root.lastLaunchReport = {
+      appLabel: job.appLabel,
+      namespace: report.namespace,
+      pid: report.pid,
+      forwardedPort: report.forwardedPort
+    }
+    Qt.callLater(root.refreshStatus)
+    root.scheduleEarlyConnectivityCheck(report.namespace)
+  }
+
   // --------------------------------------------------------------------- sync
 
-  function sync(provider, protocol) {
-    if (syncTerminalProcess.running) return false
-    var providerText = String(provider || "").trim()
-    var protocolText = String(protocol || "").trim()
-    if (!providerText) {
-      root.lastError = "Choose a provider before syncing."
-      return false
-    }
-    if (providerText === "Custom") {
-      root.lastError = "Custom configs are picked directly — nothing to sync."
-      return false
-    }
-    if (providerText === "Warp" || protocolText === "Warp") {
-      root.lastError = "Cloudflare Warp does not use vopono provider sync."
-      return false
-    }
-    if (!protocolText) {
-      root.lastError = "Choose a protocol before syncing."
+  // Sync always runs plain `vopono sync`: its interactive TUI is where new
+  // providers are chosen, so restricting it to a pre-selected provider would
+  // make first-time setup impossible from the widget. Completion is detected
+  // through vopono's `~/.config/vopono/.last-sync` stamp file, which the
+  // syncStampWatch FileView below observes.
+  function sync() {
+    if (syncTerminalProcess.running || root.awaitingSync) return false
+    if (!root.installed) {
+      root.lastError = "Vopono is not installed or not on PATH."
       return false
     }
 
+    root.syncBaselineSignature = root.providersSignature()
+    root.awaitingSync = true
+    root.lastError = ""
     syncTerminalProcess.command = [
       root.omarchyLaunchFloatingTerminal(),
-      "vopono sync " + providerText + " --protocol " + root.protocolCliValue(protocolText)
+      "vopono sync"
     ]
-    root.syncing = true
-    root.lastError = ""
-    root.syncRefreshAttempts = 0
     syncTerminalProcess.running = true
+    // Safety net in case the terminal is closed without a successful sync:
+    // the stamp watch and the signature diff are the real signals.
+    awaitSyncTimeoutTimer.restart()
     return true
+  }
+
+  function finishSync() {
+    if (!root.awaitingSync) return
+    root.awaitingSync = false
+    root.refreshProviders()
+    Qt.callLater(function() {
+      root.refreshServers(root.serverProvider, root.serverProtocol)
+    })
   }
 
   function omarchyLaunchFloatingTerminal() {
     return "omarchy-launch-floating-terminal-with-presentation"
-  }
-
-  function finishSyncTerminal(exitCode) {
-    root.syncing = false
-    // The sync itself keeps running in the floating terminal; poll the
-    // provider report a few times so freshly synced configs appear.
-    root.syncRefreshAttempts = 6
-    syncRefreshTimer.restart()
-    root.refreshProviders()
   }
 
   // ----------------------------------------------------------- custom configs
@@ -620,7 +822,9 @@ Item {
   function normalizeRoute(route) {
     if (!route || typeof route !== "object") return null
     var command = String(route.command || "").trim()
-    var provider = String(route.provider || "").trim()
+    // Canonicalise provider casing on save/load so old favourites stored as
+    // "airvpn" and newer ones stored as "AirVPN" render (and match) the same.
+    var provider = root.canonicalProviderName(String(route.provider || "").trim())
     var protocol = String(route.protocol || "").trim()
     var server = String(route.server || "").trim()
     var customConfig = String(route.customConfig || "").trim()
@@ -641,6 +845,8 @@ Item {
       protocol: protocol,
       server: server,
       customConfig: customConfig,
+      forwardingEnabled: route.forwardingEnabled === true,
+      forwardPort: Math.round(Number(route.forwardPort || 0)) || 0,
       countryCode: String(route.countryCode || "").toLowerCase(),
       country: String(route.country || "")
     }
@@ -708,15 +914,108 @@ Item {
     return true
   }
 
+  // ------------------------------------------------------------- connectivity
+
+  function namespaceHealthFor(id) {
+    return root.namespaceHealth[id] || null
+  }
+
+  function scheduleEarlyConnectivityCheck(namespaceId) {
+    if (namespaceId) root.earlyConnectivityTarget = namespaceId
+    earlyConnectivityTimer.restart()
+  }
+
+  function runConnectivityChecks() {
+    if (!root.connectivityEnabled || root.connectivityChecking) return
+    if (!root.daemonAvailable || !root.installed || root.namespaces.length === 0) return
+    var queue = []
+    for (var i = 0; i < root.namespaces.length; i++) queue.push(root.namespaces[i].name)
+    root.connectivityQueue = queue
+    root.nextConnectivityCheck()
+  }
+
+  function nextConnectivityCheck() {
+    if (root.connectivityQueue.length === 0) {
+      root.connectivityChecking = false
+      root.connectivityTarget = ""
+      return
+    }
+    var id = root.connectivityQueue.shift()
+
+    root.connectivityChecking = true
+    root.connectivityTarget = id
+    connectivityProcess.command = [root.binary, "check", id, "--json"]
+    connectivityProcess.running = true
+  }
+
+  function finishConnectivityCheck(exitCode) {
+    var id = root.connectivityTarget
+    root.connectivityTarget = ""
+    var document_ = Parser.parseCheckDocument(checkOutput.text)
+
+    // Prefer the document verdict; a non-zero exit without one counts as a
+    // failed probe.
+    var connected = document_ ? document_.connected === true : false
+
+    var health = Object.assign({}, root.namespaceHealth)
+    var entry = health[id] || { connected: false, latencyMs: null, failures: 0 }
+    if (id !== "") {
+      var failures = connected ? 0 : (entry.failures || 0) + 1
+      health[id] = {
+        connected: connected,
+        latencyMs: document_ && document_.ipv4LatencyMs !== null
+          ? document_.ipv4LatencyMs
+          : (document_ ? document_.ipv6LatencyMs : null),
+        failures: failures
+      }
+      // Forget health for namespaces that no longer exist.
+      var alive = {}
+      for (var i = 0; i < root.namespaces.length; i++) {
+        var nsId = root.namespaces[i].name
+        alive[nsId] = health[nsId] || { connected: true, latencyMs: null, failures: 0 }
+      }
+      root.namespaceHealth = alive
+    }
+    root.nextConnectivityCheck()
+  }
+
+  // ------------------------------------------------------------------- stops
+
+  // `vopono stop` is forwarded through the daemon, so no sudo prompt.
+  function stopApplication(pid) {
+    return root.queueStop(["stop", "application", String(pid)])
+  }
+
+  function stopNamespace(id) {
+    return root.queueStop(["stop", "namespace", String(id)])
+  }
+
+  function queueStop(args) {
+    if (!root.installed || !root.daemonAvailable) {
+      root.lastError = "The vopono daemon isn't running — it manages stopping."
+      return false
+    }
+    if (stopProcess.running) {
+      root.stopQueue.push(args)
+      return true
+    }
+    stopProcess.command = [root.binary].concat(args)
+    stopProcess.running = true
+    return true
+  }
+
+  property var stopQueue: []
+
   // ------------------------------------------------------------------ diagnose
 
+  // The script gathers facts headlessly, then hands everything to the
+  // default Omarchy coding agent, which launches its own window — no
+  // wrapper terminal needed.
   function diagnose() {
-    if (diagnoseTerminalProcess.running) return
-    diagnoseTerminalProcess.command = [
-      root.omarchyLaunchFloatingTerminal(),
-      root.diagnoseScriptPath
-    ]
-    diagnoseTerminalProcess.running = true
+    if (diagnoseProcess.running) return
+    root.lastError = ""
+    diagnoseProcess.command = [root.diagnoseScriptPath]
+    diagnoseProcess.running = true
   }
 
   // ------------------------------------------------------------------ objects
@@ -727,7 +1026,11 @@ Item {
     Process {
       id: versionProbe
       command: [root.binary, "--version"]
-      stdout: StdioCollector { waitForEnd: true }
+      stdout: StdioCollector {
+        id: versionOutput
+        waitForEnd: true
+        onStreamFinished: root.installedVersion = String(text || "").trim()
+      }
       stderr: StdioCollector { waitForEnd: true }
       onExited: function(exitCode) {
         root.versionChecked = true
@@ -855,14 +1158,54 @@ Item {
       command: []
       stdout: StdioCollector { waitForEnd: true }
       stderr: StdioCollector { waitForEnd: true }
-      onExited: function(exitCode) { root.finishSyncTerminal(exitCode) }
+      onExited: function(exitCode) { root.refreshProviders() }
     }
 
     Process {
-      id: diagnoseTerminalProcess
+      id: diagnoseProcess
       command: []
       stdout: StdioCollector { waitForEnd: true }
+      stderr: StdioCollector {
+        onStreamFinished: {
+          // Terminal launchers emit harmless Wayland/platform warnings even
+          // when they succeed — don't surface them as errors.
+          var real = Parser.filterWaylandNoise(text)
+          if (real !== "") root.lastError = "Diagnose helper failed: " + real
+        }
+      }
+    }
+
+    Process {
+      id: stopProcess
+      command: []
+      stdout: StdioCollector { waitForEnd: true }
+      stderr: StdioCollector {
+        id: stopErrorOutput
+        waitForEnd: true
+      }
+      onExited: function(exitCode) {
+        if (exitCode !== 0) {
+          var details = String(stopErrorOutput.text || "").trim()
+          root.lastError = "Stop failed" + (details !== "" ? ": " + details : ".")
+        }
+        Qt.callLater(root.refreshStatus)
+        if (root.stopQueue.length > 0) {
+          var next = root.stopQueue.shift()
+          stopProcess.command = [root.binary].concat(next)
+          stopProcess.running = true
+        }
+      }
+    }
+
+    Process {
+      id: connectivityProcess
+      command: []
+      stdout: StdioCollector {
+        id: checkOutput
+        waitForEnd: true
+      }
       stderr: StdioCollector { waitForEnd: true }
+      onExited: function(exitCode) { root.finishConnectivityCheck(exitCode) }
     }
 
     Process {
@@ -910,18 +1253,57 @@ Item {
       onLoadFailed: root.loadRoutes("")
       onFileChanged: reload()
     }
+
+    // vopono touches ~/.config/vopono/.last-sync after every completed
+    // sync; watching it is how the widget notices a finished terminal sync.
+    FileView {
+      id: syncStampWatch
+      path: root.routeDirectory + "/.last-sync"
+      watchChanges: true
+      printErrors: false
+      onFileChanged: root.finishSync()
+      onLoaded: if (root.awaitingSync) root.finishSync()
+    }
+  }
+
+  // Safety net: stop showing "Syncing…" if the user abandons the terminal.
+  Timer {
+    id: awaitSyncTimeoutTimer
+    interval: 13 * 60 * 1000
+    repeat: false
+    onTriggered: root.awaitingSync = false
   }
 
   Timer {
-    id: syncRefreshTimer
-    interval: 5000
-    repeat: true
-    triggeredOnStart: false
+    id: earlyConnectivityTimer
+    interval: 6000
+    repeat: false
     onTriggered: {
-      root.refreshProviders()
-      if (root.syncRefreshAttempts <= 0) stop()
-      root.syncRefreshAttempts--
+      if (root.earlyConnectivityTarget !== "" && root.namespaces.length > 0) {
+        // Probe just the freshly launched namespace first; the regular cycle
+        // covers the rest shortly after.
+        var target = root.earlyConnectivityTarget
+        root.earlyConnectivityTarget = ""
+        var known = false
+        for (var i = 0; i < root.namespaces.length; i++) {
+          if (root.namespaces[i].name === target) { known = true; break }
+        }
+        if (known) {
+          root.connectivityQueue = [target]
+          root.nextConnectivityCheck()
+          return
+        }
+      }
+      root.runConnectivityChecks()
     }
+  }
+
+  Timer {
+    id: connectivityTimer
+    interval: root.connectivityIntervalSec * 1000
+    repeat: true
+    running: true
+    onTriggered: root.runConnectivityChecks()
   }
 
   Component {
@@ -930,16 +1312,17 @@ Item {
     Process {
       id: launchJob
       property string appLabel: ""
-      property string routeName: ""
-      stdout: StdioCollector {
-        id: output
-        waitForEnd: true
+      property bool reportSeen: false
+      // The stderr collector keeps the failure details for exit reporting;
+      // stdout uses a line parser because vopono emits its launch report as
+      // the first line and then streams the application's own output.
+      stdout: SplitParser {
+        onRead: function(line) { root.handleLaunchOutput(launchJob, line) }
       }
       stderr: StdioCollector {
         id: errorOutput
         waitForEnd: true
       }
-      property alias outputText: output.text
       property alias errorText: errorOutput.text
       onStarted: root.launchJobStarted(launchJob)
       onExited: function(exitCode) { root.launchJobFinished(launchJob, exitCode) }

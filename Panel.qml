@@ -33,6 +33,8 @@ Panel {
   property string selectedProvider: ""
   property string selectedProtocol: ""
   property string selectedServer: ""
+  property bool selectedForwarding: false
+  property int selectedForwardPort: 0
   property bool favouriteSaved: false
 
   property bool cursorActive: false
@@ -50,6 +52,15 @@ Panel {
   }
   readonly property var protocolOptions: service.protocolOptions(root.selectedProvider)
   readonly property bool providerIsCustom: root.selectedProvider === "Custom"
+  // Forwarding availability is a provider + protocol combination; the
+  // capability map from `providers --json` decides whether the toggle shows.
+  readonly property bool providerHasForwarding: service.providerForwardingFor(
+    root.selectedProvider, root.providerIsCustom ? "" : root.selectedProtocol)
+  readonly property var selectedProviderEntry: service.providerEntry(root.selectedProvider)
+  readonly property bool providerForwardingAutomatic: Boolean(root.selectedProviderEntry
+    && root.selectedProviderEntry.portForwardingAutomatic)
+  readonly property bool forwardPortMissing: root.selectedForwarding
+    && !root.providerForwardingAutomatic && root.selectedForwardPort <= 0
   readonly property bool serverRequired: service.requiresServer(root.selectedProvider, root.selectedProtocol)
   readonly property bool formValid: service.ready
     && root.selectedCommand.trim() !== ""
@@ -58,6 +69,7 @@ Panel {
       ? service.customConfigPath !== ""
       : root.selectedProtocol !== ""
         && (!root.serverRequired || root.selectedServer.trim() !== ""))
+    && !root.forwardPortMissing
   readonly property string indicatorText: {
     var icon = "󰦝"
     if (!Parser.booleanValue(root.setting("showActiveCount", true), true)) return icon
@@ -205,6 +217,8 @@ Panel {
     root.selectedProvider = String(value || "")
     root.selectProtocolDefaults()
     root.resetServerInput()
+    root.selectedForwarding = false
+    root.selectedForwardPort = 0
     root.favouriteSaved = false
     if (!root.providerIsCustom) {
       root.service.refreshServers(root.selectedProvider, root.selectedProtocol)
@@ -227,20 +241,26 @@ Panel {
       else if (root.selectedProtocol === "") service.lastError = "Choose a protocol."
       else if (root.serverRequired && root.selectedServer.trim() === "")
         service.lastError = "Choose a synced server."
+      else if (root.forwardPortMissing) service.lastError = "Enter the port to forward."
       return
     }
-    root.service.launch(
-      root.selectedCommand,
-      root.selectedAppName,
-      root.selectedProvider,
-      root.providerIsCustom ? service.customConfigProtocol : root.selectedProtocol,
-      root.selectedServer,
-      root.providerIsCustom ? service.customConfigPath : ""
-    )
+    root.service.launch({
+      command: root.selectedCommand,
+      label: root.selectedAppName,
+      provider: root.selectedProvider,
+      protocol: root.providerIsCustom ? service.customConfigProtocol : root.selectedProtocol,
+      server: root.selectedServer,
+      customConfig: root.providerIsCustom ? service.customConfigPath : "",
+      forwardingEnabled: root.selectedForwarding,
+      forwardPort: root.selectedForwardPort
+    })
   }
 
   function saveCurrentFavourite() {
-    if (!root.formValid) return
+    if (!root.formValid) {
+      if (root.forwardPortMissing) service.lastError = "Enter the port to forward."
+      return
+    }
     var label = root.selectedAppName
     var countryCode = ""
     var country = ""
@@ -254,6 +274,11 @@ Panel {
         country = option.country
       }
     }
+    if (root.selectedForwarding) {
+      label += root.providerForwardingAutomatic
+        ? " · port fwd"
+        : " · port " + root.selectedForwardPort
+    }
     root.favouriteSaved = root.service.addRoute({
       name: label,
       desktopId: root.selectedAppId === "__custom__" ? "" : root.selectedAppId,
@@ -262,6 +287,8 @@ Panel {
       protocol: root.providerIsCustom ? service.customConfigProtocol : root.selectedProtocol,
       server: root.selectedServer,
       customConfig: root.providerIsCustom ? service.customConfigPath : "",
+      forwardingEnabled: root.selectedForwarding,
+      forwardPort: root.selectedForwardPort,
       countryCode: countryCode,
       country: country
     })
@@ -272,13 +299,68 @@ Panel {
     root.service.launchRoute(route)
   }
 
-  // Sync opens a floating terminal so provider credential prompts work.
-  function syncCurrent() {
-    if (!root.selectedProvider) {
-      service.lastError = "Choose a provider before syncing."
-      return
+  // Clicking a favourite (or pressing Enter on it) loads its settings into
+  // the form below — Launch is the explicit action. This makes it quick to
+  // reuse a favourite's setup for a different server or application.
+  function loadFavouriteIntoForm(route) {
+    if (!route) return
+    var provider = service.canonicalProviderName(route.provider)
+
+    // Application: prefer the registered desktop entry so label/description
+    // stay accurate; fall back to the stored command.
+    var application = route.desktopId ? root.applicationFor(route.desktopId) : null
+    if (application) {
+      root.selectedAppId = application.value
+      root.selectedAppName = application.label
+      root.selectedCommand = application.command
+    } else {
+      root.selectedAppId = "__custom__"
+      root.selectedAppName = Parser.commandLabel(route.command)
+      root.selectedCommand = route.command
     }
-    service.sync(root.selectedProvider, root.providerIsCustom ? "" : root.selectedProtocol)
+
+    root.selectedProvider = provider
+    var validProtocols = root.protocolOptions
+    // Keep the favourite's protocol even when the picker hasn't loaded yet;
+    // vopono validates the combination at launch.
+    root.selectedProtocol = String(route.protocol
+      || (validProtocols.length > 0 ? validProtocols[0].value : ""))
+
+    root.resetServerInput()
+    root.selectedServer = String(route.server || "")
+    if (serverPicker) serverPicker.value = root.selectedServer
+
+    root.selectedForwarding = route.forwardingEnabled === true
+    root.selectedForwardPort = Math.round(Number(route.forwardPort || 0)) || 0
+
+    root.favouriteSaved = false
+    if (!root.providerIsCustom) {
+      root.service.refreshServers(root.selectedProvider, root.selectedProtocol)
+    }
+  }
+
+  function copyErrorText() {
+    var message = service.errorText
+    if (message === "") return
+    root.copyValue(message)
+  }
+
+  function copyValue(value) {
+    if (value === undefined || value === null || value === "") return
+    Quickshell.execDetached(["bash", "-c", "printf %s " + Util.shellQuote(String(value)) + " | wl-copy"])
+  }
+
+  // Copy-on-click segments inside rich-text labels (ports, netns names, PIDs).
+  // Underlined so they read as interactive, but in the surrounding text colour.
+  function link(value) {
+    return '<a href="copy:' + value + '"><u>' + value + '</u></a>'
+  }
+
+  // Sync runs plain `vopono sync`: its interactive TUI is where providers are
+  // chosen, so new providers can be set up right from the widget. The service
+  // watches for freshly synced configs and refreshes when they appear.
+  function syncCurrent() {
+    service.sync()
   }
 
   function firstInteractiveSection() {
@@ -351,7 +433,8 @@ Panel {
       root.service.refresh()
     } else if (root.cursorSection === "favourites"
                && root.cursorIndex >= 0 && root.cursorIndex < root.service.routes.length) {
-      root.launchRoute(root.service.routes[root.cursorIndex])
+      // Enter loads the favourite into the form; the play button launches.
+      root.loadFavouriteIntoForm(root.service.routes[root.cursorIndex])
     } else if (root.cursorSection === "launch") {
       root.launchCurrent()
     }
@@ -395,8 +478,12 @@ Panel {
     fontSize: Style.bar.iconFont
     fixedWidth: -1
     fixedHeight: -1
-    active: service.activeCount > 0 || service.health === "error" || service.health === "dependencies"
-    activeColor: service.health === "error" || service.health === "dependencies" ? root.urgent : Color.accent
+    active: service.activeCount > 0 || service.health === "error"
+      || service.health === "dependencies" || service.health === "outdated"
+      || service.health === "unhealthy"
+    activeColor: service.health === "error" || service.health === "dependencies"
+      || service.health === "outdated" || service.health === "unhealthy"
+      ? root.urgent : Color.accent
     foreground: service.health === "missing" ? Qt.darker(root.foreground, 1.5) : root.foreground
     tooltipText: root.tooltipText
     onPressed: function(buttonCode) {
@@ -436,6 +523,13 @@ Panel {
         else if (t === "a" || t === "A") appPicker.open()
         else if (t === "p" || t === "P") providerPicker.open()
         else if ((t === "o" || t === "O") && !root.providerIsCustom) protocolPicker.open()
+        else if (t === "x" || t === "X") {
+          // Kill the namespace under the cursor (per-app ✕ is mouse-only).
+          if (root.cursorSection === "active"
+              && root.cursorIndex >= 0 && root.cursorIndex < service.namespaces.length) {
+            service.stopNamespace(service.namespaces[root.cursorIndex].name)
+          }
+        }
         else if (t === "/") {
           if (root.providerIsCustom) chooseConfigButton.clicked()
           else if (root.serverRequired) serverPicker.open()
@@ -460,55 +554,71 @@ Panel {
 
           Item {
             width: parent.width
-            implicitHeight: headerRow.implicitHeight
+            implicitHeight: headerColumn.implicitHeight
 
-            Row {
-              id: headerRow
+            Column {
+              id: headerColumn
               width: parent.width
-              spacing: Style.spacing.md
-
-              Text {
-                text: "Vopono"
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.heading
-                font.bold: true
-              }
-
-              Item { width: Math.max(0, parent.width - headerRow.children[0].width
-                - stateRow.implicitWidth - refreshButton.implicitWidth - Style.spacing.md * 3); height: 1 }
+              spacing: Style.spacing.xxs
 
               Row {
-                id: stateRow
-                spacing: Style.spacing.xs
-                anchors.verticalCenter: parent.verticalCenter
+                id: headerRow
+                width: parent.width
+                spacing: Style.spacing.md
 
-                Rectangle {
-                  width: Style.space(7)
-                  height: width
-                  radius: width / 2
+                Text {
+                  text: "󰦝"
+                  color: Color.accent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.heading + 2
                   anchors.verticalCenter: parent.verticalCenter
-                  color: service.health === "error" || service.health === "dependencies"
-                    ? root.urgent
-                    : (service.health === "active" ? Color.accent : root.foreground)
                 }
 
                 Text {
-                  text: service.stateText
-                  color: Qt.darker(root.foreground, 1.25)
+                  text: "Vopono"
+                  color: root.foreground
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
+                  font.pixelSize: Style.font.heading
+                  font.bold: true
+                  font.letterSpacing: 0.5
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Item { width: Math.max(0, parent.width - headerRow.children[0].width
+                  - headerRow.children[1].width - stateRow.implicitWidth
+                  - Style.spacing.md * 3); height: 1 }
+
+                Row {
+                  id: stateRow
+                  spacing: Style.spacing.xs
+                  anchors.verticalCenter: parent.verticalCenter
+
+                  Rectangle {
+                    width: Style.space(7)
+                    height: width
+                    radius: width / 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: service.health === "error" || service.health === "dependencies"
+                      || service.health === "outdated" || service.health === "unhealthy"
+                      ? root.urgent
+                      : (service.health === "active" ? Color.accent : root.foreground)
+                  }
+
+                  Text {
+                    text: service.stateText
+                    color: Qt.darker(root.foreground, 1.25)
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
                 }
               }
 
-              PanelActionButton {
-                id: refreshButton
-                iconText: "↻"
-                foreground: root.foreground
-                hoverColor: Color.accent
-                tooltipText: "Refresh status (r)"
-                anchors.verticalCenter: parent.verticalCenter
-                onClicked: service.refresh()
+              Text {
+                width: parent.width
+                text: "Route applications through VPN namespaces"
+                color: Qt.darker(root.foreground, 1.6)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
               }
             }
           }
@@ -516,12 +626,14 @@ Panel {
           BorderSurface {
             id: notice
             visible: !service.installed || !service.daemonAvailable
-              || service.dependencyProblem !== "" || service.errorText !== ""
+              || service.dependencyProblem !== "" || service.versionProblem !== ""
+              || service.errorText !== "" || service.connectivityProblem !== ""
             width: parent.width
             implicitHeight: noticeColumn.implicitHeight + Style.spacing.lg * 2
             color: Style.normalFillFor(root.foreground, Color.accent, root.urgent)
             borderSpec: Border.flat(
-              (service.errorText !== "" || service.dependencyProblem !== "")
+              (service.errorText !== "" || service.dependencyProblem !== ""
+                || service.versionProblem !== "")
                 ? root.urgent : Color.accent,
               Style.normalBorderWidth
             )
@@ -540,9 +652,10 @@ Panel {
                 Text {
                   width: parent.width - noticeActions.implicitWidth - Style.spacing.sm
                   text: !service.installed ? "Vopono is not installed."
-                    : (service.errorText !== "" ? "Vopono reported an error."
-                      : (service.dependencyProblem !== "" ? "Missing dependency."
-                        : "Vopono daemon isn't running."))
+                    : (service.versionProblem !== "" ? "Vopono needs updating."
+                      : (service.errorText !== "" ? "Vopono reported an error."
+                        : (service.dependencyProblem !== "" ? "Missing dependency."
+                          : "Vopono daemon isn't running.")))
                   color: root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
@@ -564,6 +677,14 @@ Panel {
                     accent: Color.accent
                     tooltipText: "Collect logs and ask the Omarchy AI agent"
                     onClicked: service.diagnose()
+                  }
+
+                  PanelActionButton {
+                    iconText: "󰆏"
+                    foreground: root.foreground
+                    hoverColor: Color.accent
+                    tooltipText: "Copy error message"
+                    onClicked: root.copyErrorText()
                   }
 
                   PanelActionButton {
@@ -603,10 +724,30 @@ Panel {
 
               Text {
                 visible: service.installed && !service.daemonAvailable
-                  && service.dependencyProblem === "" && !service.hasReportedError
                 width: parent.width
-                text: "Enable it with: sudo systemctl enable --now vopono"
+                text: "The privileged daemon is the main way to run applications through"
+                  + " vopono. Enable it with: sudo systemctl enable --now vopono"
                 color: Qt.darker(root.foreground, 1.3)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.Wrap
+              }
+
+              Text {
+                visible: service.versionProblem !== ""
+                width: parent.width
+                text: service.versionProblem
+                color: Qt.darker(root.foreground, 1.3)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.Wrap
+              }
+
+              Text {
+                visible: service.connectivityProblem !== ""
+                width: parent.width
+                text: service.connectivityProblem
+                color: root.urgent
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 wrapMode: Text.Wrap
@@ -640,10 +781,23 @@ Panel {
             Repeater {
               model: service.namespaces
               delegate: Column {
+                id: namespaceRow
                 required property var modelData
                 required property int index
+                property bool rowHovered: false
                 width: activeSection.width
                 spacing: Style.spacing.xs
+
+                // Hover tracker for the marquee; declared first so the kill
+                // buttons above it keep receiving clicks.
+                MouseArea {
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  acceptedButtons: Qt.NoButton
+                  cursorShape: Qt.PointingHandCursor
+                  onEntered: namespaceRow.rowHovered = true
+                  onExited: namespaceRow.rowHovered = false
+                }
 
                 Row {
                   width: parent.width
@@ -652,8 +806,10 @@ Panel {
                   Text {
                     text: Parser.countryFlag(modelData.countryCode) !== ""
                       ? Parser.countryFlag(modelData.countryCode) + " "
-                        + modelData.provider + " · " + modelData.protocol
-                      : modelData.provider + " · " + modelData.protocol
+                        + service.canonicalProviderName(modelData.provider) + " · "
+                        + modelData.protocol
+                      : service.canonicalProviderName(modelData.provider) + " · "
+                        + modelData.protocol
                     color: root.foreground
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
@@ -661,46 +817,112 @@ Panel {
                     elide: Text.ElideRight
                   }
 
+                  Item { width: Math.max(0, parent.width - parent.children[0].implicitWidth
+                    - uptimeLabel.implicitWidth - killNamespaceButton.implicitWidth
+                    - Style.spacing.sm * 3); height: 1 }
+
                   Text {
+                    id: uptimeLabel
                     text: modelData.uptime
                     color: Qt.darker(root.foreground, 1.45)
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
                     anchors.verticalCenter: parent.verticalCenter
                   }
+
+                  PanelActionButton {
+                    id: killNamespaceButton
+                    iconText: "󰐦"
+                    foreground: root.foreground
+                    hoverColor: root.urgent
+                    tooltipText: "Stop all applications and remove this namespace"
+                    onClicked: service.stopNamespace(modelData.name)
+                  }
                 }
 
-                Text {
+                MarqueeText {
                   width: parent.width
-                  text: (modelData.country !== "" ? modelData.country + " · " : "")
-                    + (modelData.server !== "" ? modelData.server : modelData.name)
-                  color: Qt.darker(root.foreground, 1.55)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  elide: Text.ElideRight
+                  hovered: namespaceRow.rowHovered
+                  color: {
+                    var health = service.namespaceHealthFor(modelData.name)
+                    return health && !health.connected && health.failures > 0
+                      ? root.urgent
+                      : Qt.darker(root.foreground, 1.55)
+                  }
+                  fontFamily: root.fontFamily
+                  pixelSize: Style.font.caption
+                  onLinkActivated: function(link) {
+                    if (link.indexOf("copy:") === 0) root.copyValue(link.slice(5))
+                  }
+                  text: {
+                    var health = service.namespaceHealthFor(modelData.name)
+                    var base = (modelData.country !== "" ? modelData.country + " · " : "")
+                      + modelData.server
+                    // Port summary: automatic forwarding, daemon-forwarded
+                    // ports, then --open-ports (AirVPN's manual flow).
+                    if (modelData.forwardPort !== "") {
+                      base += " · port " + root.link(modelData.forwardPort) + " forwarded"
+                    } else if (modelData.forwardedPorts.length > 0) {
+                      base += " · ports " + modelData.forwardedPorts.map(root.link).join(", ")
+                        + " forwarded"
+                    }
+                    if (modelData.openPorts.length > 0) {
+                      base += " · " + (modelData.openPorts.length === 1 ? "port " : "ports ")
+                        + modelData.openPorts.map(root.link).join(", ") + " open"
+                    }
+                    if (health && !health.connected && health.failures > 0) {
+                      base += " · no connectivity"
+                    } else if (health && health.connected && health.latencyMs !== null) {
+                      base += " · ✓ " + health.latencyMs + " ms"
+                    }
+                    return base + " · netns " + root.link(modelData.name)
+                  }
                 }
 
                 Repeater {
                   model: modelData.applications
                   delegate: Row {
+                    id: applicationRow
                     required property var modelData
                     width: parent.width
                     spacing: Style.spacing.sm
 
                     Text {
+                      textFormat: Text.StyledText
+                      linkColor: root.foreground
+                      onLinkActivated: function(link) {
+                        if (link.indexOf("copy:") === 0) root.copyValue(link.slice(5))
+                      }
+                      HoverHandler { cursorShape: Qt.PointingHandCursor }
                       text: "• " + Parser.commandLabel(modelData.command)
+                        + (Number(modelData.pid) > 0
+                          ? " (" + root.link(modelData.pid) + ")" : "")
                       color: root.foreground
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.body
                       elide: Text.ElideRight
+                      width: parent.width - appUptime.implicitWidth - killAppButton.implicitWidth
+                        - parent.spacing * 2
                     }
 
                     Text {
+                      id: appUptime
                       text: modelData.uptime
                       color: Qt.darker(root.foreground, 1.45)
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
                       anchors.verticalCenter: parent.verticalCenter
+                    }
+
+                    PanelActionButton {
+                      id: killAppButton
+                      iconText: "󰅙"
+                      foreground: root.foreground
+                      hoverColor: root.urgent
+                      tooltipText: Number(modelData.pid) > 0
+                        ? "Kill process " + modelData.pid : "Kill process"
+                      enabled: Number(modelData.pid) > 0
+                      onClicked: service.stopApplication(modelData.pid)
                     }
                   }
                 }
@@ -749,6 +971,7 @@ Panel {
                 id: favouriteRow
                 required property var modelData
                 required property int index
+                property bool rowHovered: false
                 width: favouritesSection.width
                 implicitHeight: favouriteColumn.implicitHeight + Style.spacing.md * 2
                 hasCursor: root.cursorActive && root.cursorSection === "favourites"
@@ -763,11 +986,13 @@ Panel {
                   hoverEnabled: true
                   cursorShape: Qt.PointingHandCursor
                   onEntered: {
+                    favouriteRow.rowHovered = true
                     root.cursorActive = true
                     root.cursorSection = "favourites"
                     root.cursorIndex = index
                   }
-                  onClicked: root.launchRoute(modelData)
+                  onExited: favouriteRow.rowHovered = false
+                  onClicked: root.loadFavouriteIntoForm(modelData)
                 }
 
                 Column {
@@ -779,24 +1004,37 @@ Panel {
                   anchors.rightMargin: Style.spacing.sm
                   spacing: Style.spacing.xxs
 
-                  Text {
+                  MarqueeText {
                     width: parent.width
                     text: modelData.name
+                    hovered: favouriteRow.rowHovered
                     color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    elide: Text.ElideRight
+                    fontFamily: root.fontFamily
+                    pixelSize: Style.font.body
+                    onLinkActivated: function(link) {
+                      if (link.indexOf("copy:") === 0) root.copyValue(link.slice(5))
+                    }
                   }
-                  Text {
+
+                  MarqueeText {
                     width: parent.width
-                    text: modelData.provider === "Custom"
-                      ? "Custom · " + modelData.customConfig
-                      : modelData.provider + " · " + modelData.server + " · "
-                        + Parser.protocolLabel(modelData.protocol)
+                    text: (modelData.provider === "Custom"
+                        ? "Custom · " + modelData.customConfig
+                        : service.canonicalProviderName(modelData.provider) + " · "
+                          + modelData.server + " · "
+                          + Parser.protocolLabel(modelData.protocol))
+                      + (modelData.forwardingEnabled
+                        ? (modelData.forwardPort > 0 && modelData.provider !== "Custom"
+                          ? " · port " + root.link(modelData.forwardPort) + " forwarded"
+                          : " · port forwarding")
+                        : "")
+                    hovered: favouriteRow.rowHovered
                     color: Qt.darker(root.foreground, 1.4)
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                    elide: Text.ElideRight
+                    fontFamily: root.fontFamily
+                    pixelSize: Style.font.caption
+                    onLinkActivated: function(link) {
+                      if (link.indexOf("copy:") === 0) root.copyValue(link.slice(5))
+                    }
                   }
                 }
 
@@ -962,6 +1200,73 @@ Panel {
               }
             }
 
+            Toggle {
+              width: parent.width
+              visible: root.providerHasForwarding
+              label: "Port forwarding"
+              description: root.providerForwardingAutomatic
+                ? root.selectedProvider + " manages the forwarded port automatically."
+                : "Open a specific port through the tunnel (you choose the port)."
+              checked: root.selectedForwarding
+              hasCursor: root.cursorActive && root.cursorSection === "launch"
+              foreground: Color.popups.text
+              accent: Color.accent
+              fontFamily: root.fontFamily
+              onClicked: {
+                root.selectedForwarding = !root.selectedForwarding
+                root.favouriteSaved = false
+              }
+            }
+
+            NumberField {
+              width: parent.width
+              visible: root.providerHasForwarding && root.selectedForwarding
+                && !root.providerForwardingAutomatic
+              label: "Port to forward (1–65535)"
+              value: root.selectedForwardPort
+              from: 0
+              to: 65535
+              foreground: Color.popups.text
+              accent: Color.accent
+              fontFamily: root.fontFamily
+              // Plain digits: the default locale would render 47951 as "47,951".
+              field.locale: Qt.locale("C")
+              onModified: function(value) {
+                root.selectedForwardPort = value
+                root.favouriteSaved = false
+              }
+            }
+
+            Text {
+              width: parent.width
+              visible: root.providerHasForwarding && root.selectedForwarding
+                && !root.providerForwardingAutomatic
+                && root.selectedProvider.toLowerCase() === "airvpn"
+              text: "The port must first be added in your AirVPN panel:"
+              color: Qt.darker(root.foreground, 1.5)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.Wrap
+            }
+
+            Text {
+              width: parent.width
+              visible: root.providerHasForwarding && root.selectedForwarding
+                && !root.providerForwardingAutomatic
+                && root.selectedProvider.toLowerCase() === "airvpn"
+              text: "https://airvpn.org/ports/ ↗"
+              color: Color.accent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+
+              MouseArea {
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: Qt.openUrlExternally("https://airvpn.org/ports/")
+              }
+            }
+
             Text {
               width: parent.width
               visible: !root.providerIsCustom && root.serverRequired
@@ -1008,15 +1313,40 @@ Panel {
 
               Button {
                 id: syncButton
-                text: service.syncing ? "Syncing…" : "Sync"
+                text: service.awaitingSync ? "Syncing…" : "Sync"
                 foreground: root.foreground
                 accent: Color.accent
-                enabled: !service.syncing && root.selectedProvider !== ""
-                  && !root.providerIsCustom
-                  && root.selectedProvider !== "Warp"
-                tooltipText: "Sync provider configs in a terminal"
+                enabled: !service.awaitingSync && service.installed
+                tooltipText: "Run vopono sync in a terminal — choose providers in its TUI"
                 onClicked: root.syncCurrent()
               }
+            }
+
+            Text {
+              width: parent.width
+              // Launch feedback, including the port vopono obtained for
+              // automatic-forwarding providers (PIA, AzireVPN…).
+              visible: service.lastLaunchReport !== null
+              textFormat: Text.StyledText
+              linkColor: Qt.darker(root.foreground, 1.4)
+              onLinkActivated: function(link) {
+                if (link.indexOf("copy:") === 0) root.copyValue(link.slice(5))
+              }
+              HoverHandler { cursorShape: Qt.PointingHandCursor }
+              text: {
+                var report = service.lastLaunchReport
+                if (!report) return ""
+                var line = "▶ " + report.appLabel + " → " + root.link(report.namespace)
+                if (Number(report.pid) > 0) line += " · PID " + root.link(report.pid)
+                if (report.forwardedPort !== "") {
+                  line += " · forwarded port " + root.link(report.forwardedPort)
+                }
+                return line
+              }
+              color: Qt.darker(root.foreground, 1.4)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
             }
           }
         }
