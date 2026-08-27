@@ -406,7 +406,7 @@ Panel {
               spacing: Style.spacing.md
 
               Text {
-                text: "Vopono"
+                text: service.version !== "" ? "Vopono " + service.version : "Vopono"
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.heading
@@ -453,12 +453,13 @@ Panel {
 
           BorderSurface {
             id: notice
-            visible: !service.installed || !service.daemonAvailable || service.errorText !== ""
+            visible: !service.installed || !service.daemonAvailable
+              || service.errorText !== "" || service.versionMismatch || service.toolsMissing
             width: parent.width
             implicitHeight: noticeColumn.implicitHeight + Style.spacing.lg * 2
             color: Style.normalFillFor(root.foreground, Color.accent, root.urgent)
             borderSpec: Border.flat(
-              service.errorText !== "" ? root.urgent : Color.accent,
+              service.errorText !== "" || service.versionMismatch ? root.urgent : Color.accent,
               Style.normalBorderWidth
             )
             radius: Style.cornerRadius
@@ -473,7 +474,9 @@ Panel {
                 width: parent.width
                 text: {
                   if (!service.installed) return "Vopono is not installed."
+                  if (service.versionMismatch) return "Vopono CLI / daemon version mismatch."
                   if (!service.daemonAvailable) return "Vopono daemon isn't running."
+                  if (service.toolsMissing) return "Missing vopono dependencies."
                   return "Vopono reported an error."
                 }
                 color: root.foreground
@@ -486,7 +489,7 @@ Panel {
               Text {
                 visible: !service.installed
                 width: parent.width
-                text: "Install vopono and make sure it is available on PATH."
+                text: "Install vopono, wireguard-tools, and openvpn, and make sure they are on PATH."
                 color: Qt.darker(root.foreground, 1.3)
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
@@ -498,6 +501,26 @@ Panel {
                 width: parent.width
                 text: "Enable it with: sudo systemctl enable --now vopono"
                 color: Qt.darker(root.foreground, 1.3)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.Wrap
+              }
+
+              Text {
+                visible: service.installed && service.toolsMissing
+                width: parent.width
+                text: "Install the missing dependencies: " + service.missingToolsText + "."
+                color: Qt.darker(root.foreground, 1.3)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.Wrap
+              }
+
+              Text {
+                visible: service.installed && service.versionMismatch
+                width: parent.width
+                text: service.versionMismatchText
+                color: root.urgent
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 wrapMode: Text.Wrap

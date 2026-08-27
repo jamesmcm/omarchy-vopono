@@ -17,6 +17,14 @@ Item {
   readonly property string routesPath: root.routeDirectory + "/omarchy.json"
 
   property bool installed: false
+  property bool wgAvailable: false
+  property bool openvpnAvailable: false
+  property bool wgChecked: false
+  property bool openvpnChecked: false
+  property string version: ""
+  property string daemonVersion: ""
+  property bool daemonCompatible: true
+  property bool daemonVersionKnown: false
   property bool daemonAvailable: false
   property bool refreshing: false
   property bool launching: false
@@ -55,10 +63,28 @@ Item {
 
   readonly property bool ready: root.installed && root.daemonAvailable
   readonly property int activeCount: root.namespaces.length
+  readonly property bool versionMismatch: root.installed && root.daemonAvailable
+    && root.daemonVersionKnown
+    && root.version !== "" && root.daemonVersion !== ""
+    && root.version !== root.daemonVersion
+  readonly property bool toolsMissing: root.installed
+    && (!root.wgAvailable || !root.openvpnAvailable)
+  readonly property string versionMismatchText: {
+    var base = "Vopono CLI " + root.version + " but the daemon is " + root.daemonVersion + "."
+    return root.daemonCompatible
+      ? base + " Restart the daemon to match: sudo systemctl restart vopono"
+      : base + " Major versions differ; update vopono and restart the daemon."
+  }
+  readonly property string missingToolsText: {
+    var missing = []
+    if (!root.wgAvailable) missing.push("wireguard-tools (wg)")
+    if (!root.openvpnAvailable) missing.push("openvpn")
+    return missing.join(", ")
+  }
   readonly property string state: {
     if (!root.installed) return "missing"
     if (root.syncing || root.launching || root.refreshing) return "busy"
-    if (root.lastError !== "" || root.statusError !== "") return "error"
+    if (root.lastError !== "" || root.statusError !== "" || root.versionMismatch) return "error"
     if (!root.daemonAvailable) return "daemon"
     return root.activeCount > 0 ? "active" : "inactive"
   }
@@ -100,6 +126,8 @@ Item {
 
   function startProbeProcesses() {
     if (!root.versionChecked && !versionProbe.running) versionProbe.running = true
+    if (!root.wgChecked && !wgProbe.running) wgProbe.running = true
+    if (!root.openvpnChecked && !openvpnProbe.running) openvpnProbe.running = true
     if (!daemonProbe.running) daemonProbe.running = true
   }
 
@@ -320,6 +348,31 @@ Item {
     root.refreshServers(root.serverProvider, root.serverProtocol)
   }
 
+  function finishDaemonStatus(exitCode) {
+    if (exitCode !== 0) {
+      root.daemonVersionKnown = false
+      root.daemonVersion = ""
+      root.daemonCompatible = true
+      return
+    }
+    var raw = String(daemonStatusOutput.text || "").trim()
+    var parsed = null
+    try {
+      parsed = JSON.parse(raw)
+    } catch (error) {
+      parsed = null
+    }
+    if (!parsed) {
+      root.daemonVersionKnown = false
+      root.daemonVersion = ""
+      root.daemonCompatible = true
+      return
+    }
+    root.daemonVersion = String(parsed.version || "")
+    root.daemonCompatible = parsed.compatible !== false
+    root.daemonVersionKnown = true
+  }
+
   function normalizeRoute(route) {
     if (!route || typeof route !== "object") return null
     var command = String(route.command || "").trim()
@@ -392,16 +445,23 @@ Item {
     Process {
       id: versionProbe
       command: [root.binary, "--version"]
-      stdout: StdioCollector { waitForEnd: true }
+      stdout: StdioCollector {
+        id: versionOutput
+        waitForEnd: true
+      }
       stderr: StdioCollector { waitForEnd: true }
       onExited: function(exitCode) {
         root.versionChecked = true
         root.installed = exitCode === 0
         if (root.installed) {
+          var text = String(versionOutput.text || "").trim()
+          var match = text.match(/(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/)
+          root.version = match ? match[1] : text
           if (root.lastError === "Vopono is not installed or not on PATH.")
             root.lastError = ""
           Qt.callLater(root.refreshStatus)
         } else {
+          root.version = ""
           root.lastError = "Vopono is not installed or not on PATH."
           root.refreshing = false
           root.namespaces = []
@@ -410,9 +470,50 @@ Item {
     }
 
     Process {
+      id: wgProbe
+      command: ["command", "-v", "wg"]
+      onExited: function(exitCode) {
+        root.wgAvailable = exitCode === 0
+        root.wgChecked = true
+      }
+    }
+
+    Process {
+      id: openvpnProbe
+      command: ["command", "-v", "openvpn"]
+      onExited: function(exitCode) {
+        root.openvpnAvailable = exitCode === 0
+        root.openvpnChecked = true
+      }
+    }
+
+    Process {
       id: daemonProbe
       command: ["test", "-S", root.daemonSocket]
-      onExited: function(exitCode) { root.daemonAvailable = exitCode === 0 }
+      onExited: function(exitCode) {
+        root.daemonAvailable = exitCode === 0
+        if (exitCode === 0 && !daemonStatusProcess.running) {
+          daemonStatusProcess.command = [root.binary, "daemon", "status", "--json"]
+          daemonStatusProcess.running = true
+        } else if (exitCode !== 0) {
+          root.daemonVersion = ""
+          root.daemonVersionKnown = false
+        }
+      }
+    }
+
+    Process {
+      id: daemonStatusProcess
+      command: []
+      stdout: StdioCollector {
+        id: daemonStatusOutput
+        waitForEnd: true
+      }
+      stderr: StdioCollector {
+        id: daemonStatusErrorOutput
+        waitForEnd: true
+      }
+      onExited: function(exitCode) { root.finishDaemonStatus(exitCode) }
     }
 
     Process {

@@ -12,6 +12,12 @@ The plugin is intentionally a thin shell frontend:
 
 ## Requirements
 
+The plugin needs vopono and its tunnel backends installed and on PATH:
+
+* vopono
+* wireguard-tools (provides `wg` / `wg-quick`) for WireGuard tunnels
+* openvpn for OpenVPN tunnels
+
 Install vopono and make sure the executable is on the shell's PATH. For
 launching from the widget, run the privileged daemon first:
 
