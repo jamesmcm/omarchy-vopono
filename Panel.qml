@@ -93,6 +93,8 @@ Panel {
       lines.push("Vopono is not installed")
       return lines.join("\n")
     }
+    if (root.service.cliTooOld) lines.push("Click to update vopono")
+    else if (root.service.daemonMismatchProblem !== "") lines.push("Restart the vopono daemon")
     if (!root.service.daemonAvailable) lines.push("Daemon unavailable")
     var count = root.service.activeCount
     lines.push(count + " active namespace" + (count === 1 ? "" : "s"))
@@ -515,9 +517,10 @@ Panel {
     fixedHeight: -1
     active: service.activeCount > 0 || service.health === "error"
       || service.health === "dependencies" || service.health === "outdated"
-      || service.health === "unhealthy"
+      || service.health === "mismatch" || service.health === "unhealthy"
     activeColor: service.health === "error" || service.health === "dependencies"
-      || service.health === "outdated" || service.health === "unhealthy"
+      || service.health === "outdated" || service.health === "mismatch"
+      || service.health === "unhealthy"
       ? root.urgent : Color.accent
     foreground: service.health === "missing" ? Qt.darker(root.foreground, 1.5) : root.foreground
     tooltipText: root.tooltipText
@@ -642,7 +645,8 @@ Panel {
                     radius: width / 2
                     anchors.verticalCenter: parent.verticalCenter
                     color: service.health === "error" || service.health === "dependencies"
-                      || service.health === "outdated" || service.health === "unhealthy"
+                      || service.health === "outdated" || service.health === "mismatch"
+                      || service.health === "unhealthy"
                       ? root.urgent
                       : (service.health === "active" ? Color.accent : root.foreground)
                   }
@@ -670,13 +674,14 @@ Panel {
             id: notice
             visible: !service.installed || !service.daemonAvailable
               || service.dependencyProblem !== "" || service.versionProblem !== ""
+              || service.daemonMismatchProblem !== ""
               || service.errorText !== "" || service.connectivityProblem !== ""
             width: parent.width
             implicitHeight: noticeColumn.implicitHeight + Style.spacing.lg * 2
             color: Style.normalFillFor(root.foreground, Color.accent, root.urgent)
             borderSpec: Border.flat(
               (service.errorText !== "" || service.dependencyProblem !== ""
-                || service.versionProblem !== "")
+                || service.versionProblem !== "" || service.daemonMismatchProblem !== "")
                 ? root.urgent : Color.accent,
               Style.normalBorderWidth
             )
@@ -696,9 +701,10 @@ Panel {
                   width: parent.width - noticeActions.implicitWidth - Style.spacing.sm
                   text: !service.installed ? "Vopono is not installed."
                     : (service.versionProblem !== "" ? "Vopono needs updating."
-                      : (service.errorText !== "" ? "Vopono reported an error."
-                        : (service.dependencyProblem !== "" ? "Missing dependency."
-                          : "Vopono daemon isn't running.")))
+                      : (service.daemonMismatchProblem !== "" ? "Vopono daemon out of date."
+                        : (service.errorText !== "" ? "Vopono reported an error."
+                          : (service.dependencyProblem !== "" ? "Missing dependency."
+                            : "Vopono daemon isn't running."))))
                   color: root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
@@ -774,6 +780,35 @@ Panel {
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 wrapMode: Text.Wrap
+              }
+
+              Button {
+                visible: service.cliTooOld
+                text: service.awaitingUpdate ? "Updating…" : "Click to update"
+                foreground: root.foreground
+                accent: Color.accent
+                enabled: !service.awaitingUpdate
+                tooltipText: "Run omarchy update aur pkgs in a floating terminal"
+                onClicked: service.updateVopono()
+              }
+
+              Text {
+                visible: service.daemonMismatchProblem !== ""
+                width: parent.width
+                text: service.daemonMismatchProblem
+                color: root.urgent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.Wrap
+              }
+
+              Button {
+                visible: service.daemonMismatchProblem !== ""
+                text: "Restart daemon"
+                foreground: root.foreground
+                accent: Color.accent
+                tooltipText: "Run sudo systemctl restart vopono in a floating terminal"
+                onClicked: service.restartDaemon()
               }
 
               Text {

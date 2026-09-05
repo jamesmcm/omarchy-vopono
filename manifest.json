@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.jamesmcm.vopono",
   "name": "Vopono",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "author": "James McMurray",
   "license": "MIT",
   "description": "Launch and monitor applications through vopono VPN namespaces.",

@@ -33,6 +33,9 @@ Item {
   // new configs to show up in the provider report.
   property bool awaitingSync: false
   property string syncBaselineSignature: ""
+  // True while an `omarchy update aur pkgs` terminal (version-floor update)
+  // is out there.
+  property bool awaitingUpdate: false
   property string earlyConnectivityTarget: ""
   property string lastError: ""
   property string statusError: ""
@@ -179,22 +182,35 @@ Item {
   }
 
   // Version floor: the widget depends on JSON interfaces and daemon behaviour
-  // from vopono 0.10.22 — both the CLI and the privileged daemon must be at
-  // least this version.
+  // from vopono 1.0.1 — both the CLI and the privileged daemon must be at
+  // least this version; older builds are not supported.
   readonly property string minimumVersion: Parser.MINIMUM_VOPONO_VERSION
   readonly property bool cliTooOld: root.installed && root.installedVersion !== ""
     && !Parser.isVersionAtLeast(root.installedVersion, root.minimumVersion)
-  readonly property bool daemonTooOld: root.daemonAvailable && root.daemonVersion !== ""
-    && !Parser.isVersionAtLeast(root.daemonVersion, root.minimumVersion)
+  // Daemon and CLI run the same binary, so their versions should match; a
+  // difference means the systemd daemon is still running a pre-update build
+  // and needs a restart to pick up the new one.
+  readonly property bool daemonVersionMismatch: root.daemonAvailable
+    && root.daemonVersion !== "" && root.installedVersion !== ""
+    && Parser.compareVersions(root.daemonVersion, root.installedVersion) !== 0
   readonly property string versionProblem: {
     if (!root.installed) return ""
-    if (root.cliTooOld) return "Vopono " + root.minimumVersion + "+ is required (found CLI "
-      + root.installedVersion + "). Update it and restart the daemon."
+    if (root.cliTooOld) return "Vopono " + root.minimumVersion + "+ is required (found "
+      + root.installedVersion + ")."
     if (root.daemonAvailable && !root.daemonCompatible) return "The running vopono daemon is"
       + " incompatible with this client. Restart it with: sudo systemctl restart vopono"
-    if (root.daemonTooOld) return "The running vopono daemon is outdated (" + root.daemonVersion
-      + "); " + root.minimumVersion + "+ is required. Restart it with: sudo systemctl restart vopono"
     return ""
+  }
+  // Warning for CLI/daemon version drift. Suppressed while the CLI itself is
+  // outdated — updating comes first, and restarting an old daemon is pointless.
+  readonly property string daemonMismatchProblem: {
+    if (root.cliTooOld || !root.daemonVersionMismatch) return ""
+    if (Parser.compareVersions(root.daemonVersion, root.minimumVersion) < 0) {
+      return "The running vopono daemon is outdated (" + root.daemonVersion + "); "
+        + root.minimumVersion + "+ is required. Restart the daemon to pick up the update."
+    }
+    return "The vopono daemon (" + root.daemonVersion + ") and CLI ("
+      + root.installedVersion + ") versions differ. Restart the daemon so they match."
   }
 
   readonly property string dependencyProblem: {
@@ -239,6 +255,7 @@ Item {
   readonly property string health: {
     if (!root.installed) return "missing"
     if (root.versionProblem !== "") return "outdated"
+    if (root.daemonMismatchProblem !== "") return "mismatch"
     if (root.connectivityProblem !== "") return "unhealthy"
     if (root.dependencyProblem !== "") return "dependencies"
     if (root.lastError !== "" || root.statusError !== "") return "error"
@@ -250,6 +267,7 @@ Item {
   readonly property string stateText: {
     if (root.health === "missing") return "Vopono not installed"
     if (root.health === "outdated") return "Update vopono"
+    if (root.health === "mismatch") return "Restart daemon"
     if (root.health === "unhealthy") return "Connectivity issues"
     if (root.health === "dependencies") return root.dependencyProblem
     if (root.health === "daemon") return "Daemon unavailable"
@@ -469,7 +487,7 @@ Item {
     if (!root.installed) return "Vopono is not installed or not on PATH."
     if (root.cliTooOld) {
       return "Vopono " + root.minimumVersion + "+ is required (found CLI "
-        + root.installedVersion + "). Update it and try again."
+        + root.installedVersion + "). Use Click to update first."
     }
     if (!root.daemonAvailable) {
       return "The vopono daemon isn't running — it is the main way to launch"
@@ -479,9 +497,9 @@ Item {
       return "The running vopono daemon is incompatible with this client."
         + " Restart it with: sudo systemctl restart vopono"
     }
-    if (root.daemonTooOld) {
-      return "The running vopono daemon is outdated (" + root.daemonVersion
-        + "); " + root.minimumVersion + "+ is required. Restart it with: sudo systemctl restart vopono"
+    if (root.daemonMismatchProblem !== "") {
+      return "The vopono daemon (" + root.daemonVersion + ") doesn't match the CLI ("
+        + root.installedVersion + "). Restart it with: sudo systemctl restart vopono"
     }
     if (root.usesWireguard(provider, protocol) && !root.hasWireguardTools) {
       return "wireguard-tools is required for WireGuard tunnels. Install it with: sudo pacman -S wireguard-tools"
@@ -783,6 +801,55 @@ Item {
     return "omarchy-launch-floating-terminal-with-presentation"
   }
 
+  // ------------------------------------------------------------------- update
+
+  // The CLI is below the widget's version floor: run Omarchy's package update
+  // in a floating terminal (same pattern as sync). When the terminal closes,
+  // the version probe runs again — if vopono changed, the daemon usually needs
+  // a restart and the panel will offer one.
+  function updateVopono() {
+    if (updateTerminalProcess.running || root.awaitingUpdate) return false
+    if (!root.installed) return false
+    root.awaitingUpdate = true
+    root.lastError = ""
+    updateTerminalProcess.command = [
+      root.omarchyLaunchFloatingTerminal(),
+      "omarchy update aur pkgs"
+    ]
+    updateTerminalProcess.running = true
+    return true
+  }
+
+  function finishUpdate() {
+    root.awaitingUpdate = false
+    // Force a fresh `vopono --version` probe; the updater may have swapped
+    // the binary underneath us.
+    root.versionChecked = false
+    root.refresh()
+  }
+
+  // ------------------------------------------------------------------- daemon
+
+  // The daemon (systemd unit "vopono") is running a different build than the
+  // CLI: a restart makes it pick up the freshly updated binary. sudo may need
+  // a password prompt, so reuse the floating terminal.
+  function restartDaemon() {
+    if (daemonRestartProcess.running) return false
+    if (!root.installed) return false
+    root.lastError = ""
+    daemonRestartProcess.command = [
+      root.omarchyLaunchFloatingTerminal(),
+      "sudo systemctl restart vopono"
+    ]
+    daemonRestartProcess.running = true
+    return true
+  }
+
+  function finishDaemonRestart() {
+    // systemd takes a moment to swap the daemon; re-probe shortly after.
+    daemonRestartRecheckTimer.restart()
+  }
+
   // ----------------------------------------------------------- custom configs
 
   function chooseCustomConfig() {
@@ -1047,7 +1114,10 @@ Item {
       stdout: StdioCollector {
         id: versionOutput
         waitForEnd: true
-        onStreamFinished: root.installedVersion = String(text || "").trim()
+        // `vopono --version` prints "vopono 1.0.1": keep the bare semantic
+        // version so comparisons and messages stay clean.
+        onStreamFinished: root.installedVersion = Parser.semanticVersion(text)
+          || String(text || "").trim()
       }
       stderr: StdioCollector { waitForEnd: true }
       onExited: function(exitCode) {
@@ -1180,6 +1250,22 @@ Item {
     }
 
     Process {
+      id: updateTerminalProcess
+      command: []
+      stdout: StdioCollector { waitForEnd: true }
+      stderr: StdioCollector { waitForEnd: true }
+      onExited: function(exitCode) { root.finishUpdate() }
+    }
+
+    Process {
+      id: daemonRestartProcess
+      command: []
+      stdout: StdioCollector { waitForEnd: true }
+      stderr: StdioCollector { waitForEnd: true }
+      onExited: function(exitCode) { root.finishDaemonRestart() }
+    }
+
+    Process {
       id: stopProcess
       command: []
       stdout: StdioCollector { waitForEnd: true }
@@ -1279,6 +1365,15 @@ Item {
     interval: 13 * 60 * 1000
     repeat: false
     onTriggered: root.awaitingSync = false
+  }
+
+  // After the daemon restart terminal closes, give systemd a moment before
+  // re-reading the daemon's version through `vopono status --json`.
+  Timer {
+    id: daemonRestartRecheckTimer
+    interval: 4000
+    repeat: false
+    onTriggered: root.refreshStatus()
   }
 
   Timer {

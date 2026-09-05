@@ -3,6 +3,9 @@
 An Omarchy Quattro bar widget for routing individual applications through
 vopono VPN namespaces.
 
+> **Requires vopono ≥ 1.0.1** (check with `vopono --version`) — for both the
+> CLI and the privileged daemon. Older versions are not supported.
+
 ![Vopono panel showing active VPN namespaces, favourites, and the launch form](preview.png)
 
 The plugin is intentionally a thin shell frontend:
@@ -14,10 +17,13 @@ The plugin is intentionally a thin shell frontend:
 
 ## Requirements
 
-Vopono **0.10.22 or newer** is required — for both the CLI and the privileged
-daemon — since the widget depends on the newer JSON interfaces; it checks
-both at startup and shows an "Update vopono" warning with restart hints when
-they are outdated. WireGuard tunnels need `wireguard-tools`; OpenVPN tunnels
+Vopono **1.0.1 or newer** is required — for both the CLI and the privileged
+daemon — since the widget depends on the newer JSON interfaces; older builds
+are not supported. The widget checks both at startup: an outdated CLI shows a
+"Click to update" button (runs `omarchy update aur pkgs` in a floating
+terminal), and a CLI/daemon version mismatch shows a warning with a "Restart
+daemon" button (`sudo systemctl restart vopono` in a floating terminal).
+WireGuard tunnels need `wireguard-tools`; OpenVPN tunnels
 need `openvpn` — the widget checks both and tells you what is missing before
 launching.
 
@@ -142,7 +148,7 @@ MIT — see [LICENSE.md](LICENSE.md).
 
 ## Current vopono interface
 
-The plugin targets the JSON interfaces of the current vopono CLI:
+The plugin targets the JSON interfaces of vopono 1.0.1 and newer:
 
 * `vopono status --json` — daemon availability, namespaces, applications,
   per-server country metadata
@@ -153,9 +159,9 @@ The plugin targets the JSON interfaces of the current vopono CLI:
 * `vopono exec ...`, `vopono stop ...`
 * `vopono sync ...` (in a floating terminal via the Sync button)
 
-Older builds that predate `status --json` fall back to the legacy TSV
-`list` commands; parsing lives centrally in VoponoParser.js and is covered by
-the node test-suite.
+Older builds are not supported and are blocked by the version check; the
+legacy TSV parsing in VoponoParser.js is only kept as a defensive fallback and
+is covered by the node test-suite.
 
 ## Keyboard shortcuts
 

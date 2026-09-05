@@ -14,7 +14,8 @@ var SINGLE_INSTANCE_BROWSERS = [
 
 // The widget depends on JSON interfaces and daemon behaviour introduced in
 // this release; both the CLI and the daemon must be at least this version.
-var MINIMUM_VOPONO_VERSION = "0.10.22"
+// Older builds are not supported.
+var MINIMUM_VOPONO_VERSION = "1.0.1"
 
 // Provider values are passed straight through: vopono parses --provider
 // case-insensitively, so the lowercase ids reported by providers --json can
@@ -50,11 +51,19 @@ function numberValue(value, fallback) {
   return isFinite(result) ? result : fallback
 }
 
+// First dotted-numeric version embedded in a string ("vopono 1.0.1" →
+// "1.0.1"); "" when the text holds none. `vopono --version` prefixes the
+// binary name, so raw output must not be split on "." directly.
+function semanticVersion(text) {
+  var match = /\d+(?:\.\d+)+/.exec(trim(text))
+  return match ? match[0] : ""
+}
+
 // Numeric dotted-version compare: -1 when a < b, 0 when equal, 1 when a > b.
 // Non-numeric segments and missing segments count as 0.
 function compareVersions(a, b) {
-  var partsA = trim(a).split(".")
-  var partsB = trim(b).split(".")
+  var partsA = (semanticVersion(a) || trim(a)).split(".")
+  var partsB = (semanticVersion(b) || trim(b)).split(".")
   var length = Math.max(partsA.length, partsB.length)
   for (var i = 0; i < length; i++) {
     var na = Math.round(numberValue(partsA[i], 0))
@@ -596,6 +605,7 @@ if (typeof module !== "undefined") {
     formatDuration: formatDuration,
     protocolLabel: protocolLabel,
     compareVersions: compareVersions,
+    semanticVersion: semanticVersion,
     isVersionAtLeast: isVersionAtLeast,
     parseCheckDocument: parseCheckDocument,
     parseLaunchReport: parseLaunchReport,

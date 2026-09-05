@@ -275,18 +275,28 @@ assert.equal(parser.commandLabel("/usr/bin/firefox --private-window"), "firefox"
 assert.equal(parser.booleanValue("yes", false), true)
 assert.equal(parser.booleanValue("off", true), false)
 
-// Version floor: the widget requires vopono >= 0.10.22 for CLI and daemon.
-assert.equal(parser.MINIMUM_VOPONO_VERSION, "0.10.22")
-assert.equal(parser.compareVersions("0.10.21", "0.10.22"), -1)
-assert.equal(parser.compareVersions("0.10.22", "0.10.22"), 0)
-assert.equal(parser.compareVersions("0.10.23", "0.10.22"), 1)
-assert.equal(parser.compareVersions("0.9.9", "0.10.22"), -1)   // minor < minor
-assert.equal(parser.compareVersions("1.0", "0.10.22"), 1)
-assert.equal(parser.compareVersions("0.11", "0.10.22"), 1)
-assert.equal(parser.isVersionAtLeast("0.10.21", "0.10.22"), false)
-assert.equal(parser.isVersionAtLeast("0.10.22", "0.10.22"), true)
-assert.equal(parser.isVersionAtLeast("0.11.0", "0.10.22"), true)
-assert.equal(parser.isVersionAtLeast("", "0.10.22"), true)      // unknown → allowed
+// Version floor: the widget requires vopono >= 1.0.1 for CLI and daemon;
+// older builds are not supported.
+assert.equal(parser.MINIMUM_VOPONO_VERSION, "1.0.1")
+assert.equal(parser.compareVersions("1.0.0", "1.0.1"), -1)
+assert.equal(parser.compareVersions("1.0.1", "1.0.1"), 0)
+assert.equal(parser.compareVersions("1.0.2", "1.0.1"), 1)
+assert.equal(parser.compareVersions("1.0", "1.0.1"), -1)        // missing segment counts as 0
+assert.equal(parser.compareVersions("0.10.22", "1.0.1"), -1)    // major < major
+assert.equal(parser.compareVersions("0.9.9", "0.10.22"), -1)    // minor < minor
+assert.equal(parser.compareVersions("1.1", "1.0.1"), 1)
+// `vopono --version` prints "vopono 1.0.1": the prefix must not break the
+// compare (it used to make 1.0.1 look older than 0.10.22).
+assert.equal(parser.compareVersions("vopono 1.0.1", "0.10.22"), 1)
+assert.equal(parser.compareVersions("vopono 1.0.1", "1.0.1"), 0)
+assert.equal(parser.compareVersions("vopono 0.10.21", "1.0.1"), -1)
+assert.equal(parser.semanticVersion("vopono 1.0.1"), "1.0.1")
+assert.equal(parser.semanticVersion("vopono-cli 0.10.22 (2a3b4c5)"), "0.10.22")
+assert.equal(parser.semanticVersion("no version here"), "")
+assert.equal(parser.isVersionAtLeast("vopono 1.0.1", "1.0.1"), true)
+assert.equal(parser.isVersionAtLeast("vopono 1.1.0", "1.0.1"), true)
+assert.equal(parser.isVersionAtLeast("vopono 0.10.21", "1.0.1"), false)
+assert.equal(parser.isVersionAtLeast("", "1.0.1"), true)        // unknown → allowed
 
 const desktopEntry = desktop.parseDesktopEntry(
   "[Desktop Entry]\n"
