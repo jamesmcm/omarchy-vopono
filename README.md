@@ -185,11 +185,12 @@ With the panel open:
 ## Validation without Omarchy
 
 Quickshell is intentionally not required in this repository's development
-environment. The pure JavaScript parser and desktop-entry helpers can be
-checked with:
+environment. The JavaScript helpers and service dispatch gates (using mocked
+processes) can be checked with:
 
 ~~~text
 node tests/parser.test.js
+node tests/service.test.js
 ~~~
 
 On an Omarchy 4 machine, additionally run omarchy plugin validate ., copy the

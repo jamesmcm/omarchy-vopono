@@ -27,7 +27,7 @@ Item {
   property bool legacyStatusFallbackUsed: false
   property bool daemonAvailable: false
   property string daemonVersion: ""
-  property bool daemonCompatible: true
+  property bool daemonCompatible: false
   property bool launching: false
   // True while a `vopono sync` terminal is out there and we are waiting for
   // new configs to show up in the provider report.
@@ -197,6 +197,9 @@ Item {
     if (!root.installed) return ""
     if (root.cliTooOld) return "Vopono " + root.minimumVersion + "+ is required (found "
       + root.installedVersion + ")."
+    if (root.daemonAvailable && !Parser.isVersionAtLeast(root.daemonVersion, root.minimumVersion))
+      return "A verified vopono daemon version of " + root.minimumVersion
+        + "+ is required. Update and restart it with: sudo systemctl restart vopono"
     if (root.daemonAvailable && !root.daemonCompatible) return "The running vopono daemon is"
       + " incompatible with this client. Restart it with: sudo systemctl restart vopono"
     return ""
@@ -227,7 +230,7 @@ Item {
     return ""
   }
 
-  readonly property bool ready: root.installed && root.daemonAvailable
+  readonly property bool ready: root.daemonOperationGate() === ""
   readonly property int activeCount: root.namespaces.length
   // Overall widget health. Named "health" because Item already has a state
   // property.
@@ -383,7 +386,7 @@ Item {
     root.namespaces = document_.namespaces
     root.daemonAvailable = document_.daemonAvailable
     root.daemonVersion = document_.daemonVersion || ""
-    root.daemonCompatible = document_.daemonCompatible !== false
+    root.daemonCompatible = document_.daemonCompatible === true
     root.statusError = ""
   }
 
@@ -394,7 +397,10 @@ Item {
       root.applyStatus(document_)
       return
     }
-    // Older vopono without status --json: fall back to the TSV lists once.
+    // A failed status probe invalidates any previously trusted daemon version.
+    root.daemonVersion = ""
+    root.daemonCompatible = false
+    // Older vopono without status --json: TSV lists are display-only.
     if (!root.legacyStatusFallbackUsed) {
       root.legacyStatusFallbackUsed = true
       if (!daemonSocketProbe.running) daemonSocketProbe.running = true
@@ -483,7 +489,7 @@ Item {
 
   // ------------------------------------------------------------- dependencies
 
-  function dependencyGate(provider, protocol) {
+  function daemonOperationGate() {
     if (!root.installed) return "Vopono is not installed or not on PATH."
     if (root.cliTooOld) {
       return "Vopono " + root.minimumVersion + "+ is required (found CLI "
@@ -493,7 +499,11 @@ Item {
       return "The vopono daemon isn't running — it is the main way to launch"
         + " applications through vopono. Enable it with: sudo systemctl enable --now vopono"
     }
-    if (!root.daemonCompatible && root.daemonVersion !== "") {
+    if (!Parser.isVersionAtLeast(root.daemonVersion, root.minimumVersion)) {
+      return "Cannot verify a supported vopono daemon (" + root.minimumVersion
+        + "+ required). Update and restart it with: sudo systemctl restart vopono"
+    }
+    if (!root.daemonCompatible) {
       return "The running vopono daemon is incompatible with this client."
         + " Restart it with: sudo systemctl restart vopono"
     }
@@ -501,6 +511,12 @@ Item {
       return "The vopono daemon (" + root.daemonVersion + ") doesn't match the CLI ("
         + root.installedVersion + "). Restart it with: sudo systemctl restart vopono"
     }
+    return ""
+  }
+
+  function dependencyGate(provider, protocol) {
+    var gate = root.daemonOperationGate()
+    if (gate !== "") return gate
     if (root.usesWireguard(provider, protocol) && !root.hasWireguardTools) {
       return "wireguard-tools is required for WireGuard tunnels. Install it with: sudo pacman -S wireguard-tools"
     }
@@ -651,6 +667,12 @@ Item {
 
   function startLaunchJob(commandText, appLabel, providerText, protocolText,
                           serverText, configPath, forwardingEnabled, forwardPort) {
+    // Browser detection is asynchronous; revalidate at the actual dispatch.
+    var gate = root.dependencyGate(providerText, protocolText)
+    if (gate !== "") {
+      root.lastError = gate
+      return false
+    }
     var command = [root.binary, "exec"]
     if (providerText === "Custom") {
       command.push("--custom", configPath)
@@ -836,6 +858,8 @@ Item {
   function restartDaemon() {
     if (daemonRestartProcess.running) return false
     if (!root.installed) return false
+    root.daemonVersion = ""
+    root.daemonCompatible = false
     root.lastError = ""
     daemonRestartProcess.command = [
       root.omarchyLaunchFloatingTerminal(),
@@ -846,6 +870,7 @@ Item {
   }
 
   function finishDaemonRestart() {
+    root.legacyStatusFallbackUsed = false
     // systemd takes a moment to swap the daemon; re-probe shortly after.
     daemonRestartRecheckTimer.restart()
   }
@@ -1032,6 +1057,7 @@ Item {
   }
 
   function nextConnectivityCheck() {
+    if (root.daemonOperationGate() !== "") root.connectivityQueue = []
     if (root.connectivityQueue.length === 0) {
       root.connectivityChecking = false
       root.connectivityTarget = ""
@@ -1088,8 +1114,10 @@ Item {
   }
 
   function queueStop(args) {
-    if (!root.installed || !root.daemonAvailable) {
-      root.lastError = "The vopono daemon isn't running — it manages stopping."
+    var gate = root.daemonOperationGate()
+    if (gate !== "") {
+      root.lastError = gate
+      root.stopQueue = []
       return false
     }
     if (stopProcess.running) {
@@ -1281,8 +1309,7 @@ Item {
         Qt.callLater(root.refreshStatus)
         if (root.stopQueue.length > 0) {
           var next = root.stopQueue.shift()
-          stopProcess.command = [root.binary].concat(next)
-          stopProcess.running = true
+          root.queueStop(next)
         }
       }
     }

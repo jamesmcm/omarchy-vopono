@@ -2,7 +2,7 @@
 //
 // The plugin talks to vopono through its versioned JSON interfaces:
 // status --json, providers --json and servers --json. The legacy
-// tab-separated parsers are kept so old vopono builds keep working and so
+// tab-separated parsers are kept for read-only display of old builds and so
 // the pure-JS layer stays testable from node.
 
 var SINGLE_INSTANCE_BROWSERS = [
@@ -77,9 +77,14 @@ function compareVersions(a, b) {
 }
 
 function isVersionAtLeast(version, minimum) {
-  var value = trim(version)
-  if (!value) return true // unknown → don't block, daemon compatibility flag covers it
-  return compareVersions(value, minimum) >= 0
+  // Validate the entire value before comparing. Extracting a numeric substring
+  // would accept malformed versions and prereleases of the security floor.
+  var pattern = /^(?:vopono(?:-cli)?\s+)?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
+  if (typeof version !== "string" || typeof minimum !== "string") return false
+  var value = pattern.exec(trim(version))
+  var floor = pattern.exec(trim(minimum))
+  if (!value || !floor) return false
+  return compareVersions(value.slice(1, 4).join("."), floor.slice(1, 4).join(".")) >= 0
 }
 
 // ---------------------------------------------------------------------------
@@ -311,8 +316,8 @@ function parseStatusDocument(raw) {
   var daemon = isObject(parsed.daemon) ? parsed.daemon : {}
   return {
     daemonAvailable: daemon.available === true,
-    daemonVersion: String(daemon.version || ""),
-    daemonCompatible: daemon.compatible !== false,
+    daemonVersion: typeof daemon.version === "string" ? daemon.version : "",
+    daemonCompatible: daemon.compatible === true,
     namespaces: namespaces
   }
 }

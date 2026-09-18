@@ -296,7 +296,17 @@ assert.equal(parser.semanticVersion("no version here"), "")
 assert.equal(parser.isVersionAtLeast("vopono 1.0.1", "1.0.1"), true)
 assert.equal(parser.isVersionAtLeast("vopono 1.1.0", "1.0.1"), true)
 assert.equal(parser.isVersionAtLeast("vopono 0.10.21", "1.0.1"), false)
-assert.equal(parser.isVersionAtLeast("", "1.0.1"), true)        // unknown → allowed
+for (const version of ["", null, undefined, 2, "unknown", "2", "1.1", "1.0.1junk",
+  "junk 1.0.1", "1.0.1.0", "1.0.1-rc.1", "01.0.1", "0.10.22", "1.0.0"]) {
+  assert.equal(parser.isVersionAtLeast(version, "1.0.1"), false, String(version))
+}
+assert.equal(parser.isVersionAtLeast("1.0.1+build.2", "1.0.1"), true)
+assert.equal(parser.isVersionAtLeast("1.0.1", "garbage"), false)
+for (const daemon of [{}, { version: ["1.0.1"] }, { compatible: "true" }]) {
+  const status = parser.parseStatusDocument(JSON.stringify({ daemon }))
+  assert.equal(status.daemonVersion, "")
+  assert.equal(status.daemonCompatible, false)
+}
 
 const desktopEntry = desktop.parseDesktopEntry(
   "[Desktop Entry]\n"
